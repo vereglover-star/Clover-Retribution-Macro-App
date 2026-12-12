@@ -1,3 +1,4 @@
+import skill_memory
 import customtkinter as ctk
 import tkinter as tk
 from settings import SpatialSettings
@@ -386,13 +387,13 @@ class LibraryPages:
             if SpatialUtils.load_ocr():
                 ok, worded, lines = SpatialUtils.ocr_read_screen(self.logic.utils.capture_screen_bgr(region))
                 if ok:
-                    self.log(f"Text reading: OK - read {len(worded)} line(s) on screen, e.g. "
+                    print(f"Text reading: OK - read {len(worded)} line(s) on screen, e.g. "
                              + ", ".join(f"'{ln}'" for ln in worded[:3]))
                     return
-                self.log(f"Text reading: not enough words on screen (read: "
+                print(f"Text reading: not enough words on screen (read: "
                          f"{', '.join(repr(ln) for ln in lines[:3]) or 'nothing'}) - trying the test word...")
             if self._ocr_ok():
-                self.log("Text reading: OK (read the built-in test words 'Clover Training').")
+                print("Text reading: OK (read the built-in test words 'Clover Training').")
             else:
                 self.log("Text reading doesn't work - see the popup (Auto setup needs it).")
         threading.Thread(target=run, daemon=True).start()
@@ -615,13 +616,10 @@ class LibraryPages:
 
     def _dialog_preview(self, parent, key, inline=False):
         try:
-            from PIL import Image
-            pic = Image.open(self.logic.dialog_template_path(key)).convert("RGB")
-            pic.load()
-            w, h = pic.size
-            scale = min((180 if inline else 220) / max(w, 1), (24 if inline else 34) / max(h, 1), 2.0)
-            size = (max(1, int(w * scale)), max(1, int(h * scale)))
-            img = ctk.CTkImage(light_image=pic, dark_image=pic, size=size)
+            from gui_detection import IMAGES
+            img = IMAGES.get(self.logic.dialog_template_path(key), 180 if inline else 220, 24 if inline else 34)
+            if img is None:
+                return
             if inline:
                 ctk.CTkLabel(parent, text="", image=img).pack(side="left", padx=6)
                 return
@@ -685,9 +683,18 @@ class LibraryPages:
 
     def _picture_line(self, parent, key, label="Capture"):
         ok = self.logic.has_dialog_template(key)
+
+        def redraw(p=parent, k=key, lb=label):
+            # only this row is redrawn (the rest of the card stays as it is)
+            if p.winfo_exists():
+                for w in p.winfo_children():
+                    w.destroy()
+                self._picture_line(p, k, lb)
         ctk.CTkButton(parent, text="Re-capture" if ok else label, width=100, height=26,
                       fg_color="#1c8f52", hover_color="#16743f",
-                      command=lambda k=key: self.capture_dialog_button(k)).pack(side="left")
+                      command=lambda k=key: self._capture_box(
+                          lambda box: self.logic.capture_dialog_button(k, box), "Button captured.",
+                          after=redraw)).pack(side="left")
         if ok:
             self._dialog_preview(parent, key, inline=True)
         else:
@@ -695,10 +702,10 @@ class LibraryPages:
 
     def _image_rows(self, card):
         from logic_library import MAX_MOVES
-        self._section(card, "First menu")
-        row = ctk.CTkFrame(card, fg_color="transparent"); row.pack(fill="x", padx=8, pady=2)
-        ctk.CTkLabel(row, text="Clover Training", width=112, anchor="w", font=(FONT, 12, "bold")).pack(side="left")
-        self._picture_line(row, "clover_training")
+        self._section(card, "First menu - Clover Training options",
+                      "Tick the options the macro may click; turned-off options are never clicked. Captured "
+                      "pictures are tried in this order (top first). Gold = what that option costs per round.")
+        self.variant_rows(card, "training")
         self._section(card, "Moves", "Tick the ones to train. Name = a backup if its picture isn't found. "
                                      "Slot = where it sits on your hotbar.")
         flags = self.logic.train_flags()
@@ -808,6 +815,22 @@ class LibraryPages:
         self.clover_region_lbl = ctk.CTkLabel(tab, text="", font=(FONT, 12), justify="left", wraplength=420)
         self.clover_region_lbl.pack(anchor="w", padx=4, pady=(0, 4))
         self._show_clover_region()
+        ctk.CTkLabel(tab, text="Study Again options", font=(FONT, 12, "bold"), text_color="#a39d86",
+                     anchor="w").pack(fill="x", padx=4, pady=(6, 0))
+        ctk.CTkLabel(tab, text="Capture each with the results popup visible (draw tightly around the button). "
+                     "Only ticked options are clicked; if none is ticked the macro leaves the results screen "
+                     "without buying another round.", wraplength=420, justify="left",
+                     font=(FONT, 12)).pack(anchor="w", padx=4)
+        self.variant_rows(tab, "study_again")
+        for key, label in (("study_maxed", "Capture Max Level"), ("study_leave", "Capture Leave")):
+            row = ctk.CTkFrame(tab, fg_color="transparent"); row.pack(fill="x", padx=4, pady=(4, 2))
+            status = ctk.CTkLabel(row, text=self.logic.dialog_template_status(key), font=(FONT, 12))
+            ctk.CTkButton(row, text=label, width=160, height=28, fg_color="#1c8f52", hover_color="#16743f",
+                          command=lambda k=key, st=status: self._capture_box(
+                              lambda box: self.logic.capture_dialog_button(k, box), "Button captured.",
+                              after=lambda: st.configure(text=self.logic.dialog_template_status(k)))).pack(side="left")
+            status.pack(side="left", padx=8)
+        ctk.CTkLabel(tab, text="Max Level and Leave are precalibrated. Capture either text manually to override its default if detection fails.", wraplength=420, justify="left", font=(FONT, 12)).pack(anchor="w", padx=4)
         self.overlay_switch = ctk.CTkSwitch(tab, text="Show Scan Areas", command=self.toggle_overlays, font=(FONT, 12))
         self.overlay_switch.pack(anchor="w", padx=4, pady=(2, 4))
 
@@ -928,18 +951,26 @@ class LibraryPages:
         self.root.after(3000, lambda: [b.destroy() for b in boxes])
 
     def test_gold(self):
-        if not self.logic.gold_hotbar()[0]:
-            self.log("Set the hotbar first."); return
         from logic_library import MAX_MOVES
-        flags, parts = self.logic.train_flags(), []
-        for i in range(MAX_MOVES):
-            if not flags[i]:
-                continue
-            share = self.logic.third_clover_share(self.logic.move_slot(i))
-            gold = share is not None and share >= self.logic.GOLD_SHARE
-            parts.append(f"{self.logic.move_label(i)} (slot {self.logic.move_slot(i)}): "
-                         f"{'GOLD ' if gold else 'not yet'} ({(share or 0):.2f})")
-        self.gold_test_lbl.configure(text="\n".join(parts) or "Tick moves to train first (Settings).")
+        flags = self.logic.train_flags()
+        ticked = [i for i in range(MAX_MOVES) if flags[i]]
+        if not ticked:
+            self.gold_test_lbl.configure(text="Tick moves to train first (Settings)."); return
+        self.gold_test_lbl.configure(text="Reading the hotbar...")
+
+        def run():
+            hotbar = self.logic.read_hotbar() if self.logic.gold_mode() == "auto" else None
+            parts = []
+            for i in ticked:
+                if hotbar and i in hotbar:
+                    word = "GOLD - done" if hotbar[i] else "not yet"
+                elif hotbar is None and self.logic.gold_mode() == "auto":
+                    word = "hotbar not on screen"
+                else:
+                    word = ("GOLD - done" if self.logic.move_is_gold(i) else "not yet") + " (saved spot)"
+                parts.append(f"{self.logic.move_label(i)}: {word}")
+            self.root.after(0, lambda: self.gold_test_lbl.configure(text="\n".join(parts)))
+        threading.Thread(target=run, daemon=True).start()
 
     def setup_clover_tab(self, parent):
         tab = parent
@@ -1044,6 +1075,12 @@ class LibraryPages:
 
         self.log("Clover Defaults Restored")
 
+    def _show_study_again(self):
+        if hasattr(self, "study_again_lbl"):
+            ok = self.logic.has_dialog_template("study_again")
+            self.study_again_lbl.configure(text="captured" if ok else "not set",
+                                           text_color="#7ee0a6" if ok else "#f08a7e")
+
     def _show_clover_region(self):
         r = self.settings.get("regions", {}).get("score", [0, 0, 0, 0])
         mine = r[2] > r[0] and r[3] > r[1]
@@ -1103,13 +1140,31 @@ class LibraryPages:
         lbl.configure(text=f"Lifetime used: {self.logic.lifetime_gold():,} gold")
         self.spells_label.configure(text=f"Current sum of spells: {self.logic.spells_gold():,} gold")
         names, stats = self._move_stats()
-        for i, row in enumerate(getattr(self, "move_stats_labels", [])[:len(names)]):
-            row.configure(text=f"{names[i] or f'Move {i + 1}'}: {int(stats[i] or 0):,}")
+        rows = getattr(self, "move_stats_labels", [])[:len(names)]
+        for i, row in enumerate(rows):
+            row.configure(text=f"{self._stat_name(i, names)}: {int(stats[i] or 0):,}")
+        # moves you never trained and haven't ticked are only clutter
+        flags = self.logic.train_flags() if hasattr(self.logic, "train_flags") else []
+        shown = [i for i in range(len(rows)) if stats[i] or (i < len(flags) and flags[i])] if flags \
+            else list(range(len(rows)))
+        if shown != getattr(self, "_stat_shown", None) or not all(rows[i].master.winfo_manager() for i in shown):
+            self._stat_shown = shown
+            for row in rows:
+                row.master.pack_forget()
+            for i in shown:
+                rows[i].master.pack(fill="x", padx=12, pady=3)
+
+    def _stat_name(self, i, names):
+        """The spell's name without its level, which is out of date as soon as the spell levels up."""
+        memory = getattr(self.logic, "memory", None)
+        known = memory.names(names) if memory is not None else {}
+        name = known.get(i) or skill_memory.base_name(names[i])
+        return name if sum(ch.isalpha() for ch in name) >= 4 else f"Move {i + 1}"
 
     def reset_stat(self, i):
         names, _ = self._move_stats()
         self.logic.reset_spells_gold(i)
-        self.log(f"{names[i] or f'Move {i + 1}'}: gold used reset (lifetime keeps counting)")
+        self.log(f"{self._stat_name(i, names)}: gold used reset (lifetime keeps counting)")
         self.update_gold_display()
 
     def reset_gold(self):

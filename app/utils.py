@@ -78,6 +78,8 @@ if IS_WINDOWS:
     _ARROWS = {"up": (0x26, 0x48), "down": (0x28, 0x50), "left": (0x25, 0x4B), "right": (0x27, 0x4D)}
 
     def scan_key(sc, down, extended=False, vk=0):
+        if down and threading.get_ident() in RobloxInputDriver._blocked_threads:
+            return   # a stopped run's thread: key-ups still go through, key-downs don't
         flags = 0x0008 | (0x0001 if extended else 0) | (0 if down else 0x0002)
         extra = ctypes.c_ulong(0)
         ii_ = Input_I()
@@ -119,6 +121,8 @@ if IS_WINDOWS:
         sc = key_scan_code(n)
         if sc:
             scan_key(sc, down)
+        elif down and threading.get_ident() in RobloxInputDriver._blocked_threads:
+            return
         elif down:
             keyboard.press(n)
             with _HELD_LOCK:
@@ -419,9 +423,42 @@ def play_sound(kind="event"):
 class RobloxInputDriver:
     _mouse = MouseController()
     _lock = threading.RLock()
+    # Threads of a stopped run: they may still be inside a capture / OCR call when Stop is pressed,
+    # and must not move or click afterwards. Other threads (a new run, a test) are unaffected.
+    _blocked_threads = set()
+
+    @classmethod
+    def block_thread(cls, ident):
+        if ident:
+            cls._blocked_threads.add(ident)
+
+    @classmethod
+    def unblock_thread(cls, ident=None):
+        cls._blocked_threads.discard(ident or threading.get_ident())
+
+    @classmethod
+    def blocked(cls):
+        return threading.get_ident() in cls._blocked_threads
+
+    @classmethod
+    def release_buttons(cls):
+        """Send button-up for both mouse buttons (safe if they aren't down)."""
+        if not IS_WINDOWS:
+            return
+        try:
+            extra = ctypes.c_ulong(0)
+            for flag in (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP):
+                ii_ = Input_I()
+                ii_.mi = MouseInput(0, 0, 0, flag, 0, ctypes.pointer(extra))
+                inp = Input(ctypes.c_ulong(INPUT_MOUSE), ii_)
+                ctypes.windll.user32.SendInput(1, ctypes.pointer(inp), ctypes.sizeof(inp))
+        except Exception:
+            pass
 
     @classmethod
     def move_to(cls, x, y):
+        if cls.blocked():
+            return False
         with cls._lock:
             if IS_WINDOWS:
                 left = ctypes.windll.user32.GetSystemMetrics(76)                      
@@ -460,7 +497,7 @@ class RobloxInputDriver:
         with cls._lock:
             cls.glide_to(x, y, glide)
             time.sleep(settle)
-            cls.click_at(x, y, duration, button)
+            return cls.click_at(x, y, duration, button)
 
     @classmethod
     def glide_to(cls, x, y, glide=0.12):
@@ -479,7 +516,11 @@ class RobloxInputDriver:
 
     @classmethod
     def click_at(cls, x, y, duration=0.03, button='left'):
+        if cls.blocked():
+            return False
         with cls._lock:
+            if cls.blocked():
+                return False
             if IS_WINDOWS:
                 cls.move_to(x, y)
                 time.sleep(0.02)
@@ -536,109 +577,89 @@ class _SmallTextReader:
             return self.engine(img, *args, **kwargs)
 
 
-CAPTURE = {"mode": "screen"}
+import capture as _capture
+
+# The capture manager (was a dict {"mode": ...}). ``CAPTURE.mode`` is "auto" / "screen" / "window".
+CAPTURE = _capture.CAPTURE
 
 
 def _not_blank(img):
     return img is not None and img.size > 0 and int(img[::7, ::7, :3].max()) > 0
 
 
-class _BitmapInfo(ctypes.Structure):
-    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
-                ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
-                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
-                ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32),
-                ("bmiColors", ctypes.c_uint32 * 3)]
-
-
-def _gdi():
-    if getattr(_gdi, "f", None) is None:
-        from ctypes import wintypes as w
-        u, g = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
-        sig = ((u.GetWindowRect, w.BOOL, [w.HWND, ctypes.POINTER(w.RECT)]),
-               (u.GetWindowDC, w.HDC, [w.HWND]), (u.ReleaseDC, ctypes.c_int, [w.HWND, w.HDC]),
-               (u.PrintWindow, w.BOOL, [w.HWND, w.HDC, w.UINT]), (u.IsIconic, w.BOOL, [w.HWND]),
-               (g.CreateCompatibleDC, w.HDC, [w.HDC]),
-               (g.CreateCompatibleBitmap, w.HBITMAP, [w.HDC, ctypes.c_int, ctypes.c_int]),
-               (g.SelectObject, w.HGDIOBJ, [w.HDC, w.HGDIOBJ]), (g.DeleteObject, w.BOOL, [w.HGDIOBJ]),
-               (g.DeleteDC, w.BOOL, [w.HDC]),
-               (g.GetDIBits, ctypes.c_int, [w.HDC, w.HBITMAP, w.UINT, w.UINT, ctypes.c_void_p, ctypes.c_void_p,
-                                            w.UINT]))
-        for fn, res, args in sig:
-            fn.restype, fn.argtypes = res, args
-        _gdi.f = (u, g, w)
-    return _gdi.f
-
-
 def window_shot(hwnd):
-    try:
-        u, g, w = _gdi()
-        r = w.RECT()
-        if not u.GetWindowRect(hwnd, ctypes.byref(r)) or u.IsIconic(hwnd):
-            return None, None
-        wd, ht = r.right - r.left, r.bottom - r.top
-        if wd <= 0 or ht <= 0:
-            return None, None
-        hdc = u.GetWindowDC(hwnd)
-        mem = g.CreateCompatibleDC(hdc)
-        bmp = g.CreateCompatibleBitmap(hdc, wd, ht)
-        old = g.SelectObject(mem, bmp)
-        try:
-            u.PrintWindow(hwnd, mem, 2)
-            bmi = _BitmapInfo(biSize=40, biWidth=wd, biHeight=-ht, biPlanes=1, biBitCount=32, biCompression=0)
-            buf = ctypes.create_string_buffer(wd * ht * 4)
-            if not g.GetDIBits(mem, bmp, 0, ht, buf, ctypes.byref(bmi), 0):
-                return None, None
-            img = np.frombuffer(buf, np.uint8).reshape(ht, wd, 4).copy()
-            img[:, :, 3] = 255
-            return img, (r.left, r.top)
-        finally:
-            g.SelectObject(mem, old)
-            g.DeleteObject(bmp)
-            g.DeleteDC(mem)
-            u.ReleaseDC(hwnd, hdc)
-    except Exception as e:
-        print(f"Window picture: {e}")
-        return None, None
+    """Compatibility picture of the window's *client area* (PrintWindow). (img BGRA, (left, top))."""
+    img, at = _capture.print_window_client(hwnd)
+    return (img, at) if img is not None else (None, None)
 
 
 _RW_CACHE = {"t": 0.0, "list": []}
 
 
 def _roblox_rects():
+    """[(hwnd, client rect)] of the visible Roblox windows, cached 1 s."""
     now = time.time()
     if now - _RW_CACHE["t"] > 1.0:
         out = []
-        try:
-            u, g, w = _gdi()
-            for h, _ in roblox_windows():
-                r = w.RECT()
-                if u.GetWindowRect(h, ctypes.byref(r)):
-                    out.append((h, (r.left, r.top, r.right, r.bottom)))
-        except Exception:
-            pass
+        for h, _ in roblox_windows():
+            r = _capture.client_rect(h)
+            if r:
+                out.append((h, tuple(r)))
         _RW_CACHE["t"], _RW_CACHE["list"] = now, out
     return _RW_CACHE["list"]
 
 
-def window_region(l, t, r, b):
-    best, hit = 0, None
+def invalidate_window_cache():
+    _RW_CACHE["t"] = 0.0
+    _HWND_CACHE["t"] = 0.0
+
+
+def hwnd_for_region(l, t, r, b):
+    best, hit = 0, 0
     for h, (wl, wt, wr, wb) in _roblox_rects():
         area = max(0, min(r, wr) - max(l, wl)) * max(0, min(b, wb) - max(t, wt))
         if area > best:
             best, hit = area, h
-    if hit is None:
+    return hit
+
+
+_HWND_CACHE = {"t": 0.0, "hwnd": 0, "pinned": 0}
+
+
+def pin_roblox(hwnd):
+    """The macro remembers which Roblox window it drives; every capture/click uses that one."""
+    _HWND_CACHE["pinned"] = int(hwnd or 0)
+    _HWND_CACHE["t"] = 0.0
+
+
+def roblox_hwnd():
+    """The Roblox window to use: the pinned one if it still exists, else the foreground Roblox
+    window, else the top-most one. Cached 0.5 s."""
+    now = time.time()
+    if now - _HWND_CACHE["t"] < 0.5 and _HWND_CACHE["hwnd"]:
+        return _HWND_CACHE["hwnd"]
+    wins = [h for h, _ in roblox_windows()]
+    pinned = _HWND_CACHE["pinned"]
+    if pinned and pinned in wins:
+        h = pinned
+    else:
+        fg = _capture.foreground_window()
+        h = fg if fg in wins else (last_roblox() if wins else 0)
+    _HWND_CACHE.update(t=now, hwnd=h or 0)
+    return h or 0
+
+
+def roblox_client():
+    """(hwnd, [l, t, r, b] client rect in screen pixels) of the Roblox window, or (hwnd, None)."""
+    h = roblox_hwnd()
+    return h, (_capture.client_rect(h) if h else None)
+
+
+def window_region(l, t, r, b):
+    hit = hwnd_for_region(l, t, r, b)
+    if not hit:
         return None
-    img, at = window_shot(hit)
-    if img is None:
-        return None
-    out = np.zeros((max(1, b - t), max(1, r - l), 4), np.uint8)
-    out[:, :, 3] = 255
-    x1, y1 = max(l, at[0]), max(t, at[1])
-    x2, y2 = min(r, at[0] + img.shape[1]), min(b, at[1] + img.shape[0])
-    if x2 > x1 and y2 > y1:
-        out[y1 - t:y2 - t, x1 - l:x2 - l] = img[y1 - at[1]:y2 - at[1], x1 - at[0]:x2 - at[0]]
-    return out
+    return CAPTURE.grab_compat((l, t, r, b), hit)
 
 
 def backup_screen_image(size):
@@ -678,26 +699,22 @@ class SpatialUtils:
         return g.sct
 
     def _grab(self, monitor):
+        """BGRA picture of a screen rectangle. Uses the capture manager: standard screen capture,
+        or the throttled compatibility capture after a *confirmed* persistent failure. A black region
+        alone never switches backends (black bars / hidden hotbar are normal)."""
         l, t = int(monitor["left"]), int(monitor["top"])
         r, b = l + int(monitor["width"]), t + int(monitor["height"])
-        if CAPTURE["mode"] == "window":
-            img = window_region(l, t, r, b)
-            if _not_blank(img):
-                return img
+        hwnd = hwnd_for_region(l, t, r, b)
         try:
-            img, err = np.array(self.sct.grab(monitor)), None
+            img, err = CAPTURE.grab((l, t, r, b), hwnd), None
         except Exception as e:
             img, err = None, e
         if _not_blank(img):
             return img
-        alt = window_region(l, t, r, b)
-        if _not_blank(alt):
-            if CAPTURE["mode"] != "window":
-                CAPTURE["mode"] = "window"
-                print("Screenshots: the normal screen copy came back black - using the backup "
-                      "(Windows draws the Roblox window) from now on.")
-            return alt
+        if hwnd:
+            CAPTURE.maybe_probe(hwnd)
         if img is None:
+            alt = window_region(l, t, r, b) if hwnd else None
             if alt is not None:
                 return alt
             raise err
@@ -706,11 +723,40 @@ class SpatialUtils:
     _shared_ocr = None
     _ocr_lock = threading.Lock()
 
+    @staticmethod
+    def _limit_ocr_threads(threads=None):
+        """onnxruntime's default (one busy-waiting thread per core) made OCR ~8x slower on a 22-core PC
+        and kept the cores spinning afterwards, slowing the clover loop ~9x. Use a few threads that
+        sleep when idle. Must run before RapidOCR() builds its sessions."""
+        try:
+            import onnxruntime as ort
+            import rapidocr_onnxruntime.utils as ru
+        except Exception:
+            return False
+        if getattr(ru, "_macro_limited", False):
+            return True
+        n = threads or max(1, min(4, (os.cpu_count() or 4) // 2))
+
+        def options():
+            o = ort.SessionOptions()
+            o.intra_op_num_threads = n
+            o.inter_op_num_threads = 1
+            try:
+                o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                o.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            except Exception:
+                pass
+            return o
+        ru.SessionOptions = options
+        ru._macro_limited = True
+        return True
+
     @classmethod
     def load_ocr(cls):
         with cls._ocr_lock:
             if cls._shared_ocr is None:
                 try:
+                    cls._limit_ocr_threads()
                     from rapidocr_onnxruntime import RapidOCR
                     try:
                         cls._shared_ocr = _SmallTextReader(RapidOCR(det_model_path=None, det_limit_type="max",
@@ -809,24 +855,7 @@ class SpatialUtils:
                 "height": int(region[3] - region[1])
             }
         else:
-            try:
-                
-                windows = [w for w in pywinctl.getAllWindows() if is_roblox_title(w.title)]
-                if windows:
-                    
-                    active = pywinctl.getActiveWindow()
-                    target = active if active and is_roblox_title(active.title) else windows[0]
-                    
-                    monitor = {
-                        "top": target.top,
-                        "left": target.left,
-                        "width": target.width,
-                        "height": target.height
-                    }
-                else:
-                    monitor = self.sct.monitors[1]
-            except Exception:
-                monitor = self.sct.monitors[1]
+            monitor = _roblox_monitor() or self.sct.monitors[1]
         
         img = self._grab(monitor)
         
@@ -845,21 +874,7 @@ class SpatialUtils:
                 "height": int(region[3] - region[1])
             }
         else:
-            try:
-                windows = [w for w in pywinctl.getAllWindows() if is_roblox_title(w.title)]
-                if windows:
-                    active = pywinctl.getActiveWindow()
-                    target = active if active and is_roblox_title(active.title) else windows[0]
-                    monitor = {
-                        "top": target.top,
-                        "left": target.left,
-                        "width": target.width,
-                        "height": target.height
-                    }
-                else:
-                    monitor = self.sct.monitors[1]
-            except Exception:
-                monitor = self.sct.monitors[1]
+            monitor = _roblox_monitor() or self.sct.monitors[1]
         
         img = self._grab(monitor)
         
@@ -1060,14 +1075,28 @@ def window_center(hwnd):
 
 
 def roblox_windows():
+    """[(hwnd, title)] of the visible Roblox windows. Plain Win32 and skipping this program's own
+    windows: asking one of those for its title from a worker thread waits for the GUI thread, so a busy
+    GUI froze the macro with it."""
     try:
-        import pywinctl
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        me = os.getpid()
         out = []
-        for w in pywinctl.getAllWindows():
-            if is_roblox_title(w.title) and getattr(w, "isVisible", True):
-                h = w.getHandle() if hasattr(w, "getHandle") else None
-                if h:
-                    out.append((int(h), w.title))
+
+        def visit(h, _):
+            if u.IsWindowVisible(h):
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                if pid.value != me:
+                    buf = ctypes.create_unicode_buffer(64)
+                    u.GetWindowTextW(h, buf, 64)
+                    if is_roblox_title(buf.value):
+                        out.append((int(h), buf.value))
+            return True
+        proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u.EnumWindows(proto(visit), 0)
         return out
     except Exception:
         return []
@@ -1139,21 +1168,40 @@ def foreground_roblox():
     return fg if fg in [h for h, _ in roblox_windows()] else 0
 
 
-def check_capture():
-    _RW_CACHE["t"] = 0.0
-    rects = _roblox_rects()
-    out = {"roblox": bool(rects), "screen_ok": False, "backup_ok": False, "mode": CAPTURE["mode"]}
-    if not rects:
-        return out
-    _, (l, t, r, b) = rects[0]
+def _roblox_monitor():
+    """mss monitor dict of the Roblox window's outer rect (what get_roblox_window_region uses)."""
+    h = roblox_hwnd()
+    if not h:
+        return None
     try:
-        with (getattr(mss, "MSS", None) or mss.mss)() as sct:
-            out["screen_ok"] = _not_blank(np.array(sct.grab({"left": l, "top": t, "width": r - l, "height": b - t})))
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(h), ctypes.byref(r)):
+            return None
+        if r.right - r.left < 50 or r.bottom - r.top < 50:
+            return None
+        return {"left": r.left, "top": r.top, "width": r.right - r.left, "height": r.bottom - r.top}
+    except Exception:
+        return None
+
+
+def check_capture():
+    """Capture health check for the GUI. Keys kept from the old version: roblox, screen_ok, backup_ok, mode."""
+    invalidate_window_cache()
+    h, rect = roblox_client()
+    out = {"roblox": bool(rect), "screen_ok": False, "backup_ok": False, "mode": CAPTURE.mode,
+           "status": CAPTURE.status()}
+    if not rect:
+        return out
+    try:
+        out["screen_ok"] = not _capture.is_black(CAPTURE.grab_screen(rect))
     except Exception:
         pass
-    out["backup_ok"] = _not_blank(window_region(l, t, r, b))
+    img, _ = _capture.print_window_client(h)
+    out["backup_ok"] = img is not None and not _capture.is_black(img)
     if not out["screen_ok"] and out["backup_ok"]:
-        CAPTURE["mode"] = out["mode"] = "window"
+        CAPTURE.force_compat("the screen copy of Roblox is black, the window copy isn't")
+    out["status"] = CAPTURE.status()
     return out
 
 

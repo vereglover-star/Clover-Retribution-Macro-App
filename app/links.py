@@ -60,7 +60,16 @@ def load_local():
     _apply(_read(os.path.join(_base(), CACHE_FILE)))
 
 
-def refresh_async():
+def refresh_async(max_age=24 * 3600):
+    """Refresh the link list from GitHub at most once a day (the cached copy is used otherwise)."""
+    try:
+        import time as _t
+        cache = os.path.join(_base(), CACHE_FILE)
+        if os.path.exists(cache) and _t.time() - os.path.getmtime(cache) < max_age:
+            return
+    except Exception:
+        pass
+
     def run():
         try:
             import requests

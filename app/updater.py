@@ -1,3 +1,4 @@
+import time
 import os
 import sys
 import zipfile
@@ -49,7 +50,7 @@ class SpatialUpdater:
                         f"Do you want to download and install it?"):
                         return data.get("zipball_url"), latest_version
                 elif not silent:
-                    messagebox.showinfo("No Updates", f"You are already using the latest version ({self.current_version}).")
+                    messagebox.showinfo("No Updates", f"No newer release of the original macro (yours is based on {self.current_version}).")
             else:
                 if not silent:
                     messagebox.showerror("Error", f"Could not check for updates. GitHub returned: {response.status_code}")
@@ -120,8 +121,27 @@ class SpatialUpdater:
         return None
 
     def install_update(self, download_url):
+        """Only ever called after the user clicked 'Check for updates' and confirmed.
+
+        This copy is a customised fork (branding.FORK): the upstream program is downloaded into its own
+        folder next to this one and opened for the user to compare - app/ and data/ are never replaced.
+        For an unmodified copy the old in-place update runs, after backing app/ up to _macro_backups."""
         from settings import get_root_path
         dest_dir = get_root_path()
+        try:
+            import branding
+            fork = bool(branding.FORK)
+        except Exception:
+            fork = True
+        if fork:
+            return self._download_side_by_side(download_url, dest_dir)
+        try:
+            backup = os.path.join(os.path.dirname(dest_dir), "_macro_backups",
+                                  "app_before_update_" + time.strftime("%Y%m%d_%H%M%S"))
+            shutil.copytree(os.path.join(dest_dir, "app"), backup, ignore=shutil.ignore_patterns("__pycache__"))
+        except Exception as e:
+            if not messagebox.askyesno("Update", f"Couldn't back up the app folder first ({e}). Update anyway?"):
+                return
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
                 zip_path = os.path.join(temp_dir, "update.zip")
@@ -183,6 +203,31 @@ class SpatialUpdater:
             messagebox.showerror("Error", f"Failed to install update: {e}\n\nIf the macro doesn't start, download it "
                                           "again from GitHub and copy your old data folder into the new one.")
 
+    def _download_side_by_side(self, download_url, dest_dir):
+        import time as _t
+        target = os.path.join(os.path.dirname(dest_dir), "upstream_update_" + _t.strftime("%Y%m%d_%H%M%S"))
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                zip_path = os.path.join(temp_dir, "update.zip")
+                why = self._download(download_url, zip_path)
+                if why:
+                    messagebox.showerror("Update", f"The download didn't come through properly ({why}).\n\n"
+                                                   "Nothing was changed.")
+                    return
+                with zipfile.ZipFile(zip_path) as z:
+                    z.extractall(target)
+            messagebox.showinfo(
+                "Update downloaded (not installed)",
+                "This is a customised copy, so the upstream version was NOT installed over it.\n\n"
+                f"It was unpacked to:\n{target}\n\nCompare or merge it yourself; your app and data folders "
+                "are unchanged.")
+            try:
+                os.startfile(target)
+            except Exception:
+                pass
+        except Exception as e:
+            messagebox.showerror("Update", f"Couldn't download the update: {e}\n\nNothing was changed.")
+
     def restart_app(self):
         try:
             from settings import flush_all
@@ -191,8 +236,11 @@ class SpatialUpdater:
                 subprocess.Popen([sys.executable])
             else:
                 from settings import get_app_path, get_root_path
+                vbs = os.path.join(get_root_path(), "Start_Macro.vbs")
                 launcher = os.path.join(get_root_path(), "Windows_Launcher.bat")
-                if os.path.exists(launcher):
+                if os.path.exists(vbs):
+                    subprocess.Popen(["wscript.exe", vbs], cwd=get_root_path())
+                elif os.path.exists(launcher):
                     subprocess.Popen(["cmd", "/c", "start", "", launcher], cwd=get_root_path())
                 else:
                     subprocess.Popen([sys.executable, os.path.join(get_app_path(), "main.py")], cwd=get_root_path())

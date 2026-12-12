@@ -9,7 +9,7 @@ FORMAT = 1
 LIBRARY_KEYS = ("move_names", "train_moves", "gold_move_slots", "dialog_mode", "dialog_wait",
                 "after_training_wait", "manual_moves", "positions", "gold_hotbar", "gold_mode",
                 "hide_chat_in_minigame", "minigame_threshold", "clover_colors", "clover_tolerances",
-                "color_tolerance", "sound_when_done")
+                "color_tolerance", "sound_when_done", "dialog_variants", "clover_vision")
 LIBRARY_REGIONS = ("score", "chat_button")
 
 

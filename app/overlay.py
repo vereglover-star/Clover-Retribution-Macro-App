@@ -292,9 +292,13 @@ class ActionBadge(RecordingBadge):
 def show_action(app, text, running):
     badge = getattr(app, "_action_badge", None)
     try:
-        on = bool(app.settings.get("show_action_badge", True))
+        on = bool(app.settings.get("show_action_badge", True)) and not app.settings.get("low_impact_mode", False)
     except Exception:
         on = True
+    # never draw over the game while clovers are being scanned: a top-most window in the captured
+    # area would be in every screenshot (and re-placing it can make the game repaint)
+    if getattr(getattr(app, "logic", None), "minigame_running", False):
+        on = False
     if not running or not on:
         if badge is not None:
             badge.destroy()
@@ -312,14 +316,10 @@ def show_action(app, text, running):
     try:
         if pos is not None:
             raise StopIteration
-        import pywinctl
-        from utils import is_roblox_title
-        w = next((w for w in pywinctl.getAllWindows() if is_roblox_title(w.title)), None)
-        a = pywinctl.getActiveWindow()
-        if a is not None and is_roblox_title(a.title):
-            w = a
-        if w is not None:
-            pos = (w.left + w.width / 2, w.top + 70)
+        from utils import roblox_client
+        _h, rect = roblox_client()
+        if rect:
+            pos = ((rect[0] + rect[2]) / 2, rect[1] + 40)
             app._badge_pos, app._badge_pos_t = pos, _t.time()
     except Exception:
         pass

@@ -899,7 +899,7 @@ class SmartMacroLogic:
                 return True
         except Exception:
             return True
-        if self.running and self.app.settings.get("force_roblox_focus", True)                 and time.time() - getattr(self, "_focus_try", 0) > 2.0:
+        if self.running and self.app.settings.get("force_roblox_focus", False)                 and time.time() - getattr(self, "_focus_try", 0) > 2.0:
             self._focus_try = time.time()
             from utils import focus_roblox
             if focus_roblox(getattr(self, "_roblox_hwnd", 0)):

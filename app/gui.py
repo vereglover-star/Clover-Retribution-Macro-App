@@ -17,6 +17,8 @@ import collections
 from gui_library import LibraryPages
 from gui_routes import RoutePages
 from gui_popups import PopupPages
+from gui_detection import DetectionPages
+import branding
 
 FAIL_MSG = "Capture failed - drag a bigger box."
 
@@ -33,7 +35,7 @@ class MacroSelector:
         self.root = root
         self.on_select = on_select
         self.current_version = current_version
-        self.root.title("VunVun's Macro Hub")
+        self.root.title(branding.app_name() + " - Hub")
         fit_window(self.root, 820, 520, 600, 400)
 
         self.updater = SpatialUpdater(current_version, "Vunoxoulia", "Clover-Retribution-Macro-App")
@@ -42,7 +44,7 @@ class MacroSelector:
         self.setup_ui()
 
     def show(self):
-        self.root.title("VunVun's Macro Hub")
+        self.root.title(branding.app_name() + " - Hub")
         fit_window(self.root, 820, 520, 600, 400)
         self.frame.pack(fill="both", expand=True)
         if getattr(self, "_addons_dirty", False):
@@ -81,7 +83,8 @@ class MacroSelector:
 
     def launch_library(self):
         SpatialSettings().set("last_macro", "library_new")
-        self.on_select("Library Macro", LibraryLogic, tabs=["Main", "Setup", "Options", "Hotkeys", "Statistics"],
+        self.on_select("Library Macro", LibraryLogic, tabs=["Main", "Setup", "Clovers", "Options", "Detection", "Hotkeys",
+                                                                "Statistics"],
                        tutorial_url="video_library")
 
     def open_theme_editor(self):
@@ -152,7 +155,7 @@ class MacroSelector:
         head = ctk.CTkFrame(self.frame, fg_color="transparent")
         head.pack(fill="x", padx=32, pady=(26, 4))
         ctk.CTkLabel(head, text="Select a macro", font=(FONT, 26, "bold"), text_color="#e6b84f").pack(side="left")
-        ver = ctk.CTkLabel(head, text=f"v{self.current_version}", font=(FONT, 12), text_color="#a39d86")
+        ver = ctk.CTkLabel(head, text=f"v{branding.VERSION}", font=(FONT, 12), text_color="#a39d86")
         ver.pack(side="left", padx=10, pady=(8, 0))
         clicks = []
 
@@ -426,6 +429,19 @@ class MacroSelector:
     LAST_NAMES = {"library_new": "Library", "skill": "Skill",
                   "events": "Event Notifier", "mining": "Mining", "fishing": "Fishing"}
 
+    @classmethod
+    def open_last(cls, on_select):
+        """Open the macro used last time without drawing the menu first. False if there is none."""
+        if not SpatialSettings().get("tour_done", False):
+            return False
+        starter = cls.__new__(cls)
+        starter.on_select = on_select
+        target = starter._continue_target()
+        if not target or str(SpatialSettings().get("last_macro")).startswith("addon:"):
+            return False
+        target[1]()
+        return True
+
     def _continue_target(self):
         last = SpatialSettings().get("last_macro") or ""
         if last.startswith("addon:"):
@@ -639,7 +655,13 @@ NAV_ICONS = {
     "Fishing Settings": "✎", "Pop Up": "❐", "Events": "♪", "Hotkeys": "⌨", "Statistics": "▤",
     "Routes": "⤳", "Moves": "✦",
     "Rotation": "⟳", "Skill Combo": "⇉", "Items": "❖", "Timers": "⧖", "General": "⚙", "Options": "≡", "Logs": "▤",
+    "Clovers": "✿", "Detection": "◎", "__settings": "⚙",
 }
+# The short layout (Library / Mining / Fishing): these in the sidebar, every other page under "Settings"
+SIMPLE_PRIMARY = ("Main", "Setup", "Statistics")
+SIMPLE_ORDER = ("Options", "Clovers", "Pop Up", "Hotkeys", "Detection", "Events", "General")
+SIMPLE_LABELS = {"Main": "Home", "Statistics": "Stats", "__settings": "Settings", "Options": "Macro",
+                 "Pop Up": "Pop-ups", "Events": "Alerts", "General": "App"}
 SIDEBAR_WIDE, SIDEBAR_NARROW = 150, 56
 _ICON_CACHE = {}
 
@@ -694,6 +716,7 @@ class SidebarNav:
         self.content = ctk.CTkFrame(root, fg_color="transparent")
         self.content.pack(side="left", fill="both", expand=True, padx=12, pady=12)
         self.pages, self.buttons, self.current = {}, {}, None
+        self.labels, self.sub_buttons, self.group, self._last_sub = {}, {}, None, None
         self._headings = []
         self._on_show = {}
         self._builders = {}
@@ -702,9 +725,10 @@ class SidebarNav:
             self.root.after_idle(lambda: self.set_collapsed(True))
 
     def _label(self, name, collapsed):
+        text = self.labels.get(name, name)
         if collapsed:
-            return "" if self._icon(name) else name[:1]
-        return f" {name}" if self._icon(name) else f"  {name}"
+            return "" if self._icon(name) else text[:1]
+        return f" {text}" if self._icon(name) else f"  {text}"
 
     def _icon(self, name, selected=False):
         from theme import c
@@ -801,19 +825,68 @@ class SidebarNav:
             lbl.pack(anchor="w", padx=6)
         self._headings.append((lbl, line))
 
-    def add(self, name):
-        page = ctk.CTkFrame(self.content, fg_color="#121b17", corner_radius=10)
+    def _side_button(self, name, command):
         btn = ctk.CTkButton(self.nav_frame, text=self._label(name, self.collapsed), width=1,
                             image=self._icon(name), compound="left",
                             anchor="center" if self.collapsed else "w",
                             height=25 if self.compact else 31, corner_radius=8, font=(FONT, 13),
-                            fg_color="transparent", hover_color="#22302a", text_color="#cfc6ab",
-                            command=lambda n=name: self.set(n))
+                            fg_color="transparent", hover_color="#22302a", text_color="#cfc6ab", command=command)
         btn.pack(fill="x", pady=1)
-        self.pages[name], self.buttons[name] = page, btn
+        self.buttons[name] = btn
+        return btn
+
+    def add(self, name):
+        page = ctk.CTkFrame(self.content, fg_color="#121b17", corner_radius=10)
+        self._side_button(name, lambda n=name: self.set(n))
+        self.pages[name] = page
+        # Every page stays in place, stacked; showing one only brings it to the front. Taking a page out
+        # and laying the next one out again on each click made switching visibly slow.
+        page.place(x=0, y=0, relwidth=1, relheight=1)
         if self.current is None:
             self.set(name)
+        else:
+            page.lower()
         return page
+
+    def add_simple(self, names):
+        """Home, Setup and Stats in the sidebar; the rest as tabs on one "Settings" page."""
+        self.labels = SIMPLE_LABELS
+        primary = [n for n in SIMPLE_PRIMARY if n in names]
+        rest = sorted((n for n in names if n not in primary),
+                      key=lambda n: SIMPLE_ORDER.index(n) if n in SIMPLE_ORDER else 99)
+        for n in primary:
+            self.add(n)
+        if rest:
+            self.group = ctk.CTkFrame(self.content, fg_color="#0c1310", corner_radius=0)
+            self.group.place(x=0, y=0, relwidth=1, relheight=1)
+            self.group.lower()
+            bar = ctk.CTkFrame(self.group, fg_color="#15201b", corner_radius=8)
+            bar.pack(fill="x", pady=(0, 8))
+            body = ctk.CTkFrame(self.group, fg_color="transparent")
+            body.pack(fill="both", expand=True)
+            self._last_sub = rest[0]
+            self._side_button("__settings", lambda: self.set(self._last_sub))
+            for i, n in enumerate(rest):
+                page = ctk.CTkFrame(body, fg_color="#121b17", corner_radius=10)
+                page.place(x=0, y=0, relwidth=1, relheight=1)
+                self.pages[n] = page
+                b = ctk.CTkButton(bar, text=self.labels.get(n, n), width=1, height=28, corner_radius=6,
+                                  font=(FONT, 12), fg_color="transparent", hover_color="#22302a",
+                                  text_color="#cfc6ab", command=lambda n=n: self.set(n))
+                b.grid(row=0, column=i, sticky="ew", padx=2, pady=3)
+                bar.grid_columnconfigure(i, weight=1)
+                self.sub_buttons[n] = b
+        self.set((primary or rest)[0])
+
+    def _mark_button(self, name, on):
+        btn = self.buttons.get(name)
+        if btn is not None:
+            btn.configure(fg_color="#1c8f52" if on else "transparent", text_color="#0c1310" if on else "#cfc6ab",
+                          font=(FONT, 13, "bold") if on else (FONT, 13), image=self._icon(name, selected=on))
+        tab = self.sub_buttons.get(name)
+        if tab is not None:
+            tab.configure(fg_color="#1c8f52" if on else "transparent", text_color="#0c1310" if on else "#cfc6ab",
+                          font=(FONT, 12, "bold") if on else (FONT, 12))
 
     ALIASES = {}
     MERGED = ("Settings", "Minigame", "Fishing Settings")
@@ -833,15 +906,19 @@ class SidebarNav:
 
     def set(self, name):
         name = self._real(name)
-        if self.current:
-            self.pages[self.current].pack_forget()
-            self.buttons[self.current].configure(fg_color="transparent", text_color="#cfc6ab", font=(FONT, 13),
-                                                 image=self._icon(self.current))
-        self.pages[name].pack(fill="both", expand=True)
-        self.buttons[name].configure(fg_color="#1c8f52", text_color="#0c1310", font=(FONT, 13, "bold"),
-                                     image=self._icon(name, selected=True))
+        self._build(name)                   # before it is shown, so it never appears half drawn
+        old = self.current
+        if old and old != name:
+            self._mark_button(old, False)
+            if old in self.sub_buttons and name not in self.sub_buttons:
+                self._mark_button("__settings", False)
+        self.pages[name].lift()
+        if name in self.sub_buttons:
+            self.group.lift()
+            self._last_sub = name
+            self._mark_button("__settings", True)
+        self._mark_button(name, True)
         self.current = name
-        self._build(name)
         fn = self._on_show.get(name)
         if fn:
             try:
@@ -851,6 +928,9 @@ class SidebarNav:
 
     def lazy(self, name, builder):
         self._builders[name] = builder
+        if not hasattr(self, "_all_builders"):
+            self._all_builders = {}
+        self._all_builders[name] = builder
         if name == self.current:
             self._build(name)
 
@@ -864,6 +944,38 @@ class SidebarNav:
 
     def get(self):
         return self.current
+
+    def prebuild(self, delay=250, gap=60):
+        """Build the not-yet-opened pages one by one while the window is idle, so the first visit
+        to a page is as quick as later ones. Stops when the window is gone."""
+        def step():
+            try:
+                if not self._builders or not self.root.winfo_exists():
+                    return
+                if float(self.root.attributes("-alpha")) < 1.0:
+                    later(100)                  # not before the window has been shown
+                    return
+                self._build(next(iter(self._builders)))
+                later(gap)
+            except Exception as e:
+                print(f"prebuild: {e}")
+
+        def later(ms):
+            # after_idle: whatever is waiting to be drawn (the window itself, a click) goes first
+            self.root.after(ms, lambda: self.root.after_idle(step))
+        self.root.after_idle(lambda: later(delay))
+
+    def rebuild(self, name):
+        """Rebuild one page from scratch (e.g. after Reset); other pages are untouched."""
+        name = self._real(name)
+        fn = getattr(self, "_all_builders", {}).get(name)
+        if not fn:
+            return
+        for w in self.pages[name].winfo_children():
+            w.destroy()
+        self._builders[name] = fn
+        if name == self.current:
+            self._build(name)
 
     def add_grouped(self, names, groups):
         names = list(names)
@@ -884,7 +996,8 @@ class SidebarNav:
 NAV_SECTIONS = ("Setup", "Status", "Options", "Shared")
 NAV_GROUPS = {"Settings": "Setup", "Minigame": "Setup", "Options": "Options", "Fishing Settings": "Setup", "Setup": "Setup",
               "Rotation": "Setup", "Skill Combo": "Setup",
-              "Main": "Status", "Statistics": "Status", "Logs": "Status",
+              "Main": "Status", "Statistics": "Status", "Logs": "Status", "Detection": "Status",
+              "Clovers": "Setup",
               "Items": "Options", "Timers": "Options",
               "Pop Up": "Shared", "Events": "Shared", "Hotkeys": "Shared", "General": "Shared"}
 NAV_ORDER = {}
@@ -1026,7 +1139,7 @@ class StartCheck:
         win.protocol("WM_DELETE_WINDOW", close)
 
 
-class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
+class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages, DetectionPages):
     KIND = None
     NO_OK_EVENTS = False
     WINDOW_WIDTH = None
@@ -1066,6 +1179,7 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
         self.DEFAULT_CLOVER_COLORS = {"gold": (255, 180, 51), "silver": (164, 178, 178), "bronze": (198, 62, 37)}
         self.DEFAULT_CLOVER_TOLERANCES = {"gold": 5, "silver": 5, "bronze": 5}
         self.root.protocol("WM_DELETE_WINDOW", self.exit_app)
+        self.start_ui_pump()
         self.setup_ui()
         self.register_hotkeys()
 
@@ -1074,9 +1188,12 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
         self.tabview = SidebarNav(self.root, self.root.title())
         if self._fitted_width < self._wanted_width:
             self.root.after_idle(lambda: self.tabview.set_collapsed(True))
-        self.tabview.add_grouped(self.tabs_to_show, NAV_GROUPS)
+        if "Main" in self.tabs_to_show:
+            self.tabview.add_simple(self.tabs_to_show)
+        else:
+            self.tabview.add_grouped(self.tabs_to_show, NAV_GROUPS)
         if self.on_back:
-            self.tabview.footer_button("←  Back to Menu", self.go_back)
+            self.tabview.footer_button("←  All macros", self.go_back)
         from logic_events import WATCHER
         if not self._no_ok_events:
             WATCHER.attach(self.settings)
@@ -1087,13 +1204,15 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
                     "Hotkeys": self.setup_hotkeys_tab, "Statistics": self.setup_statistics_tab,
                     "Setup": {"library": self.setup_library_checklist, "mining": self.setup_mining_checklist,
                               "fishing": self.setup_fishing_checklist}.get(kind),
-                    "General": self.setup_general_tab}
+                    "General": self.setup_general_tab,
+                    "Detection": self.setup_detection_tab, "Clovers": self.setup_clovers_tab}
         builders.update(self.extra_builders())
         for name in self.tabs_to_show:
             if builders.get(name):
                 self.tabview.lazy(name, builders[name])
+        self.tabview.prebuild()
         if self._is_library:
-            self.root.after(1500, self._ocr_check_on_open)
+            self.root.after(4000, self._ocr_check_on_open)      # after the window is up and responsive
 
     @property
     def _no_ok_events(self):
@@ -1125,42 +1244,43 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
 
     def setup_main_tab(self):
         tab = self.tabview.tab("Main")
-        ctk.CTkLabel(tab, text=self.root.title().upper(), font=(FONT, 20, "bold"), text_color="#1c8f52").pack(pady=(10, 2))
+        head = ctk.CTkFrame(tab, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(14, 8))
+        ctk.CTkLabel(head, text=branding.app_name(), font=(FONT, 18, "bold"), text_color="#f3ecd8").pack(side="left")
+        ctk.CTkLabel(head, text=f"v{branding.VERSION}", font=(FONT, 12), text_color="#a39d86").pack(side="right")
 
-
-        status_card = ctk.CTkFrame(tab, fg_color="#15201b", border_color="#2a3a33", border_width=1, corner_radius=8)
-        status_card.pack(fill="x", padx=20, pady=(6, 6))
-        self.status_label = ctk.CTkLabel(status_card, text="Status: <Not Started>", font=(FONT, 13, "bold"), text_color="#f3ecd8")
-        self.status_label.pack(pady=8, padx=10)
-
-        main_btn = dict(height=40, corner_radius=8, font=(FONT, 13, "bold"))
-        self.start_btn = ctk.CTkButton(tab, text="", command=self.toggle_macro, **main_btn)
-        self.start_btn.pack(pady=(6, 4), fill="x", padx=40)
+        # what it is doing, then the one button that matters
+        card = ctk.CTkFrame(tab, fg_color="#15201b", border_color="#2a3a33", border_width=1, corner_radius=10)
+        card.pack(fill="x", padx=16, pady=(0, 8))
+        self._dash, self._dash_shown = {}, {}
+        state = ctk.CTkLabel(card, text="Ready", font=(FONT, 18, "bold"), text_color="#f3ecd8", anchor="w",
+                             height=26)
+        state.pack(fill="x", padx=14, pady=(10, 0))
+        self._dash["state"] = state
+        self.status_label = ctk.CTkLabel(card, text="Press Start when you are in the library.", font=(FONT, 12),
+                                         text_color="#a39d86", anchor="nw", wraplength=420, justify="left",
+                                         height=34)
+        self.status_label.pack(fill="x", padx=14, pady=(0, 6))
+        self.start_btn = ctk.CTkButton(card, text="", command=self.toggle_macro, height=44, corner_radius=8,
+                                       font=(FONT, 16, "bold"))
+        self.start_btn.pack(fill="x", padx=12, pady=(0, 12))
         self._shown_running = None
         self._sync_start_btn()
+        if self._is_library:
+            self.build_dashboard(tab)
 
         self._always_ok_on = False
         if not self._no_ok_events:
             self.always_ok_btn = big_toggle(tab, self.toggle_always_ok)
+            self.always_ok_btn.configure(height=30, font=(FONT, 12))
             self._ok_toggles = [self.always_ok_btn]
             style_toggle(self.always_ok_btn, False, "Always Click Pop Ups")
-            self.always_ok_btn.pack(pady=4, fill="x", padx=40)
-            ok_hint = ctk.CTkLabel(tab, text="Set up pop ups (OK and others) on the Pop Up page", font=(FONT, 12),
-                                   text_color="#cfc6ab", cursor="hand2")
-            ok_hint.pack(pady=(0, 2))
-            ok_hint.bind("<Button-1>", lambda e=None: self.tabview.set("Pop Up"))
-        gen_hint = ctk.CTkLabel(tab, text="Click delay, keeping Roblox in focus and the badge: General page",
-                                font=(FONT, 12), text_color="#cfc6ab", cursor="hand2")
-        gen_hint.pack(pady=(0, 6))
-        gen_hint.bind("<Button-1>", lambda e=None: self.tabview.set("General"))
+            self.always_ok_btn.pack(pady=(0, 6), fill="x", padx=16)
 
-        tutorial_link = ctk.CTkLabel(tab, text="Video Tutorial", font=(FONT, 14, "underline"), text_color="#4fd1c5", cursor="hand2")
-        tutorial_link.pack(side="bottom", pady=(2, 8))
-        tutorial_link.bind("<Button-1>", lambda e=None: links.open_link(self.tutorial_url))
         self.run_panel = RunPanel(tab, self.root, lambda: self.logic.running, self._run_counters(),
                                   self.logic.setup_problems, lambda go: self.point_to(*go), self.open_log,
                                   self._recent)
-        self.run_panel.pack(fill="both", expand=True, padx=20, pady=(0, 4))
+        self.run_panel.pack(fill="both", expand=True, padx=12, pady=(0, 8))
 
     DIALOG_HINTS = {
         "image": "With the dialogue open, drag a box around each button once. The macro clicks wherever that "
@@ -1183,6 +1303,7 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
         return d.get_input()
 
     def go_back(self):
+        self.stop_ui_pump()
         self.logic.stop()
         from utils import clear_keys
         clear_keys()
@@ -1194,7 +1315,9 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
 
 
     def setup_general_tab(self):
-        general_settings(fast_scroll_frame(self.tabview.tab("General"), padx=4, pady=4), self.settings)
+        page = fast_scroll_frame(self.tabview.tab("General"), padx=4, pady=4)
+        general_settings(page, self.settings)
+        self.build_personalize(page)
 
     def setup_hotkeys_tab(self):
         tab = self.tabview.tab("Hotkeys")
@@ -1335,7 +1458,7 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
         if hasattr(self.logic, "toggle_recording"):
             press_hotkey("record", self.logic.toggle_recording, default="f9")
 
-        self.log("Hotkeys registered")
+        print("Hotkeys registered")
 
     def _test_busy(self):
         t = getattr(self, "_test_thread", None)
@@ -1377,8 +1500,9 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
 
     def refresh_macro(self):
         def stop():
+            # logic.stop() logs "Macro stopped" itself (once)
             self.logic.stop()
-            self.root.after(0, lambda: (self.register_hotkeys(), self.log("Macro stopped")))
+            self.root.after(0, self.register_hotkeys)
         threading.Thread(target=stop, daemon=True).start()
 
     def _run_test(self, fn):
@@ -1409,16 +1533,22 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
         if not _printed:
             print(msg)
         if threading.current_thread() is not threading.main_thread():
+            # batched: the UI pump draws queued lines every 100 ms instead of one Tk callback per line
+            if self.queue_log(msg, hold):
+                return
             try:
-                self.root.after(0, lambda m=msg: self.log(m, _printed=True, hold=hold))
+                self.root.after(0, lambda m=msg: self._log_main(m, hold))
             except Exception:
                 pass
             return
+        self._log_main(msg, hold)
+
+    def _log_main(self, msg, hold=0):
         self._remember(msg)
         if not hasattr(self, 'status_label'):
             return
         try:
-            self.status_label.configure(text=f"Status: {msg}")
+            self.status_label.configure(text=str(msg))
         except Exception:
             pass
         now = time.time()
@@ -1541,6 +1671,7 @@ class SpatialGUI(StartCheck, LibraryPages, RoutePages, PopupPages):
             self.color_labels[key].configure(text=str(list(color)))
 
     def exit_app(self):
+        self.stop_ui_pump()
         self.logic.stop()
         from settings import flush_all
         flush_all()

@@ -79,11 +79,15 @@ class FullSetup:
         if not target:
             return self.fail("menu", "couldn't find 'Clover Training'")
         (tx, ty), _ = target
-        self._save_button_picture("clover_training", tx, ty)
+        # save the picture to the variant that was found (never over another variant's picture)
+        variant = getattr(lib, "last_training_variant", None) or next(iter(lib.enabled_variants("training")), None)
+        vid = variant["id"] if variant else "training_1"
+        self._save_button_picture(vid, tx, ty)
+        lib._pending_cost = lib.variant_cost(variant) if variant else None
         lib.human_click(tx, ty, duration=0.15)
         lib._park_mouse()
         time.sleep(lib.after_training_wait())
-        self.note(True, "Clover Training found and saved")
+        self.note(True, f"{variant['name'] if variant else 'Clover Training'} found and saved")
 
         self.say("reading the move list...")
         listed = lib.scan_move_list(alive=self.alive, keep_unread=mode == "image")

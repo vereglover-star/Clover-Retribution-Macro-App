@@ -31,7 +31,8 @@ def private_removed(settings):
 
 def system_info(version):
     from importlib import metadata
-    lines = [f"VunVun's Macro {version}", f"Saved {time.strftime('%Y-%m-%d %H:%M:%S')}",
+    import branding
+    lines = [f"{branding.APP_NAME} v{branding.VERSION} (base {version})", f"Saved {time.strftime('%Y-%m-%d %H:%M:%S')}",
              f"Python {platform.python_version()} {64 if sys.maxsize > 2 ** 32 else 32}-bit ({sys.executable})",
              f"Windows {platform.platform()} ({platform.machine()})", "", "Packages:"]
     for p in PACKAGES:

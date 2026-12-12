@@ -1,6 +1,7 @@
 import ctypes
 import os
 import threading
+import capture
 import cv2
 import time
 import random  
@@ -73,6 +74,7 @@ class BaseLogic:
                 self.remember_roblox()
             except Exception:
                 self._roblox_hwnd = 0
+            self.run_id = getattr(self, "run_id", 0) + 1
             self.running = True
             self.paused = False
             self.ok_scanner_running = True
@@ -93,6 +95,7 @@ class BaseLogic:
             self.running = False
             self.ok_scanner_running = False
             self._release_keys()
+            RobloxInputDriver.unblock_thread()
 
     @staticmethod
     def _release_keys():
@@ -108,13 +111,26 @@ class BaseLogic:
             return
         self.running = False
         self.ok_scanner_running = False
+        # refuse any click from this run's threads (one may still be inside a capture / OCR call)
+        for t in (self.thread, self.ok_scanner_thread, *getattr(self, "helper_threads", ())):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                RobloxInputDriver.block_thread(t.ident)
+        RobloxInputDriver.release_buttons()
         self.app.log("Stopping macro...")
-        if self.ok_scanner_thread:
-            self.ok_scanner_thread.join(timeout=1.0)
-        if self.thread:
-            self.thread.join(timeout=1.0)
+        for t in (self.ok_scanner_thread, self.thread, *getattr(self, "helper_threads", ())):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=1.0)
         self._release_keys()
-        self.app.log("Macro stopped")
+        busy = [t for t in (self.thread,) if t is not None and t.is_alive()]
+        if busy:
+            # the loop is finishing a blocking call; it re-checks `running` (and inputs stay blocked)
+            self.app.log("Macro stopped (finishing the last screen read in the background - no more inputs).")
+        else:
+            self.app.log("Macro stopped")
+
+    def alive(self, run_id=None):
+        """True while this run is still the current one and running (use after blocking calls)."""
+        return self.running and (run_id is None or run_id == getattr(self, "run_id", 0))
 
     def start_global_ok_scanner(self):
         if self._global_ok_active:
@@ -130,13 +146,14 @@ class BaseLogic:
 
     @staticmethod
     def _ok_wait(took):
-        return min(10.0, max(1.0, took * 10))
+        """Pause between two looks for pop ups: short, but longer on a PC where one look is slow."""
+        return min(2.0, max(0.3, took * 3))
 
     def _global_ok_loop(self):
         while self._global_ok_active:
             took = 0.0
-            if getattr(self, "turning", False):
-                time.sleep(0.05)
+            if getattr(self, "turning", False) or (self.running and self.ok_scanner_running):
+                time.sleep(0.25)            # a running macro has its own pop up watcher
                 continue
             if self._ok_scanner_lock.acquire(blocking=False):
                 t0 = time.perf_counter()
@@ -154,6 +171,12 @@ class BaseLogic:
                 time.sleep(0.25)
 
     def _ok_scanner_loop(self):
+        try:
+            self._ok_scanner_body()
+        finally:
+            RobloxInputDriver.unblock_thread()
+
+    def _ok_scanner_body(self):
         while self.running and self.ok_scanner_running:
             took = 0.0
             if getattr(self, "turning", False):
@@ -177,11 +200,12 @@ class BaseLogic:
                 time.sleep(0.25)
 
     def remember_roblox(self):
-        from utils import foreground_roblox, roblox_windows
-        self._roblox_hwnd = foreground_roblox() or next((h for h, _ in roblox_windows()), 0)
+        from utils import foreground_roblox, roblox_windows, last_roblox, pin_roblox
+        self._roblox_hwnd = foreground_roblox() or last_roblox() or next((h for h, _ in roblox_windows()), 0)
+        pin_roblox(self._roblox_hwnd)
 
     def force_focus_on(self):
-        return bool(self.app.settings.get("force_roblox_focus", True))
+        return bool(self.app.settings.get("force_roblox_focus", False))
 
     def wait_focus_for_test(self, seconds=10):
         from utils import roblox_windows, focus_roblox
@@ -218,6 +242,8 @@ class BaseLogic:
                      "see the Hotkeys tab.)")
         return False
 
+    FOCUS_RECLAIM_AFTER = 120.0      # e.g. something popped up over the game while you were asleep
+
     def wait_for_roblox_focus(self):
         if self.check_focus():
             return True
@@ -229,12 +255,13 @@ class BaseLogic:
                 self.app.log("Brought Roblox back to the front.")
                 return True
         self.app.log("Waiting for Roblox... (Focus the game!)")
-        last_try = time.time()
+        last_try = lost_at = time.time()
         while self.running:
             if self.check_focus():
                 self.app.log("Roblox focus detected!")
                 return True
-            if self.force_focus_on() and time.time() - last_try > 2.0:
+            left_alone = time.time() - lost_at > self.FOCUS_RECLAIM_AFTER
+            if (self.force_focus_on() or left_alone) and time.time() - last_try > 2.0:
                 from utils import focus_roblox
                 last_try = time.time()
                 if focus_roblox(getattr(self, "_roblox_hwnd", 0)) and self.check_focus():
@@ -302,14 +329,12 @@ class BaseLogic:
         return 1920, 1080           
 
     def get_roblox_window_region(self):
+        """Outer rect of the Roblox window the macro uses (same window as every capture/click)."""
         try:
-            import pywinctl
-            from utils import is_roblox_title
-            windows = [w for w in pywinctl.getAllWindows() if is_roblox_title(w.title)]
-            if windows:
-                active = pywinctl.getActiveWindow()
-                w = active if active and is_roblox_title(active.title) else windows[0]
-                return [w.left, w.top, w.left + w.width, w.top + w.height]
+            from utils import _roblox_monitor
+            m = _roblox_monitor()
+            if m:
+                return [m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"]]
         except Exception:
             pass
         screen_w, screen_h = self.get_screen_size()
@@ -351,11 +376,8 @@ class BaseLogic:
         scan = regions.get("ok_scan_area", [0, 0, 0, 0])
         if scan and any(v != 0 for v in scan):
             return list(scan)
-        if self._ok_button_box() and fast:
-            return list(self.get_roblox_window_region())
         if self._ok_button_box():
-            m = self.utils.sct.monitors[0]
-            return [m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"]]
+            return self._popup_search_region(fast)
         return None
 
     def _ok_button_box(self, pad=0):
@@ -371,12 +393,21 @@ class BaseLogic:
                 self.app.log("OK detection not set up — capture the OK button on the Pop Up page.")
                 self._ok_region_warned = True
             return None
-        sx, sy = search[0], search[1]
-        frame = cv2.cvtColor(self.utils.capture_screen_bgr(search), cv2.COLOR_BGR2GRAY)
+        frame, (sx, sy) = self._grab_gray(search)
 
         tpl = self._load_ok_template()
         if tpl is not None and tpl.shape[0] <= frame.shape[0] and tpl.shape[1] <= frame.shape[1]:
-            return self._match_on_roblox(frame, tpl, (sx, sy))
+            hit = self._match_on_roblox(frame, tpl, (sx, sy))
+            if hit:
+                return hit
+            # Roblox's boxes differ in height, so "Ok" is not always in the saved strip
+            window = list(self._popup_search_region(fast))
+            if window != list(search):
+                whole, origin = self._grab_gray(window)
+                return self._match_on_roblox(whole, tpl, origin, threshold=0.92)
+            return None
+        if getattr(self, "minigame_running", False):
+            return None                 # reading text is too slow to do between clover clicks
 
         if not any(self.app.settings.get("regions", {}).get("ok_scan_area") or [0]):
             search = self._ok_button_box(self.OK_SEARCH_PAD) or search
@@ -389,7 +420,8 @@ class BaseLogic:
 
     def resolve_ok_click(self, hit):
         pos = self.app.settings.get("regions", {}).get("ok_click_pos", [0, 0])
-        if pos and len(pos) == 2 and any(v != 0 for v in pos):
+        if pos and len(pos) == 2 and any(v != 0 for v in pos) \
+                and abs(pos[0] - hit[0]) <= 40 and abs(pos[1] - hit[1]) <= 20:
             return (pos[0], pos[1], hit[2])
         return hit
 
@@ -519,8 +551,8 @@ class BaseLogic:
     def run_popup(self, pp, found_xy, fast=False):
         steps = pp.get("steps") or []
         if not steps:
-            spot = tuple(pp["click"]) if any(pp["click"]) else tuple(found_xy)
-            self.app.log(f"Pop up '{pp['name']}': clicking {spot}" + ("" if any(pp["click"]) else " (where it was found)"))
+            spot, why = self.popup_click_spot(pp, found_xy)
+            self.app.log(f"Pop up '{pp['name']}': clicking {spot} ({why})")
             return self._click_ok(*spot) is not False
         for n, st in enumerate(steps, start=1):
             time.sleep(max(0.0, float(st.get("wait") or 0)))
@@ -540,6 +572,38 @@ class BaseLogic:
                 return False
         return True
 
+    @staticmethod
+    def white_button(gray):
+        """Centre of the lowest white button with writing on it (Roblox's "Ok") in a picture, or None."""
+        if gray is None:
+            return None
+        n, _, stats, _ = cv2.connectedComponentsWithStats((gray >= 235).astype(np.uint8))
+        found = []
+        for x, y, w, h, area in stats[1:]:
+            if w >= 40 and h >= 18 and w >= 1.4 * h and area >= 0.7 * w * h and (gray[y:y + h, x:x + w] < 140).any():
+                found.append((y + h // 2, x + w // 2))
+        if not found:
+            return None
+        y, x = max(found)
+        return int(x), int(y)
+
+    def popup_click_spot(self, pp, found_xy):
+        """Where to click a recognised pop up. The button seen in its own picture comes first: a saved
+        screen position stops fitting as soon as the window moves or changes size."""
+        tpl = self._popup_tpl(pp)
+        saved = pp.get("click") or [0, 0]
+        if tpl is not None:
+            h, w = tpl.shape[:2]
+            left, top = found_xy[0] - w // 2, found_xy[1] - h // 2
+            if any(saved) and left <= saved[0] < left + w and top <= saved[1] < top + h:
+                return (int(saved[0]), int(saved[1])), "your click spot"
+            button = self.white_button(tpl)
+            if button:
+                return (int(left + button[0]), int(top + button[1])), "its button"
+        if any(saved):
+            return (int(saved[0]), int(saved[1])), "your click spot"
+        return (int(found_xy[0]), int(found_xy[1])), "where it was found"
+
     def has_popup_picture(self, pp):
         return os.path.exists(self.popup_path(pp))
 
@@ -558,10 +622,62 @@ class BaseLogic:
         return hit[1]
 
     def _popup_search_region(self, fast=False):
+        """Where pop ups are looked for: the Roblox window(s). A click only ever goes to Roblox, so
+        searching the other screens as well only made every look many times slower."""
         if fast:
             return list(self.get_roblox_window_region())
+        try:
+            from utils import _roblox_rects
+            rects = [r for _, r in _roblox_rects()]
+        except Exception:
+            rects = []
+        if rects:
+            return [min(r[0] for r in rects), min(r[1] for r in rects),
+                    max(r[2] for r in rects), max(r[3] for r in rects)]
         m = self.utils.sct.monitors[0]
         return [m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"]]
+
+    def _grab_gray(self, region):
+        """(grey picture, its top-left on screen) for a pop up search. While a minigame is being played
+        the picture it just took is used, so looking for pop ups doesn't cost clover clicks."""
+        shared = capture.BUS.latest(max_age=0.4) if getattr(self, "minigame_running", False) else None
+        if shared is not None:
+            l, t, r, b = shared.rect
+            x0, y0, x1, y1 = max(l, region[0]), max(t, region[1]), min(r, region[2]), min(b, region[3])
+            wanted = (region[2] - region[0]) * (region[3] - region[1])
+            if x1 > x0 and y1 > y0 and wanted > 0 and (x1 - x0) * (y1 - y0) >= 0.9 * wanted:
+                part = shared.image[int(y0 - t):int(y1 - t), int(x0 - l):int(x1 - l)]
+                return cv2.cvtColor(part, cv2.COLOR_BGR2GRAY), (int(x0), int(y0))
+        # one look asks for the Roblox window more than once (Ok, then your own pop ups): take it once
+        key = (threading.get_ident(), tuple(region))
+        last = self.__dict__.get("_grab_last")
+        if last and last[0] == key and time.perf_counter() - last[1] < 0.15:
+            return last[2], (region[0], region[1])
+        gray = cv2.cvtColor(self.utils.capture_screen_bgr(region), cv2.COLOR_BGR2GRAY)
+        self._grab_last = (key, time.perf_counter(), gray)
+        return gray, (region[0], region[1])
+
+    @staticmethod
+    def _match_scores(frame, tpl, threshold):
+        """cv2.matchTemplate's score map. A big picture is searched at half size first and only the
+        likely places are scored at full size - several times faster, same answer there."""
+        th, tw = tpl.shape[:2]
+        if frame.size < 300_000 or min(th, tw) < 20:
+            return cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
+        half = lambda img: cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        coarse = cv2.matchTemplate(half(frame), half(tpl), cv2.TM_CCOEFF_NORMED)
+        res = np.full((frame.shape[0] - th + 1, frame.shape[1] - tw + 1), -1.0, np.float32)
+        for _ in range(12):
+            _, val, _, (x, y) = cv2.minMaxLoc(coarse)
+            if val < threshold - 0.35:
+                break
+            coarse[max(0, y - th // 4):y + th // 4 + 1, max(0, x - tw // 4):x + tw // 4 + 1] = -1
+            x0, y0 = max(0, 2 * x - 4), max(0, 2 * y - 4)
+            x1, y1 = min(res.shape[1], 2 * x + 5), min(res.shape[0], 2 * y + 5)
+            if x1 > x0 and y1 > y0:
+                res[y0:y1, x0:x1] = cv2.matchTemplate(frame[y0:y1 + th - 1, x0:x1 + tw - 1], tpl,
+                                                      cv2.TM_CCOEFF_NORMED)
+        return res
 
     def _match_on_roblox(self, frame, tpl, origin, threshold=None):
         if tpl is None or tpl.shape[0] > frame.shape[0] or tpl.shape[1] > frame.shape[1]:
@@ -569,7 +685,7 @@ class BaseLogic:
         if threshold is None:
             threshold = float(self.app.settings.get("ok_match_threshold", self.OK_MATCH_THRESHOLD))
         from utils import roblox_window_at
-        res = cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
+        res = self._match_scores(frame, tpl, threshold)
         th, tw = tpl.shape[:2]
         for _ in range(8):
             _, val, _, loc = cv2.minMaxLoc(res)
@@ -586,9 +702,7 @@ class BaseLogic:
         if tpl is None:
             return None
         if frame is None:
-            region = self.popup_area(pp) or self._popup_search_region()
-            frame = cv2.cvtColor(self.utils.capture_screen_bgr(region), cv2.COLOR_BGR2GRAY)
-            origin = region[:2]
+            frame, origin = self._grab_gray(self.popup_area(pp) or self._popup_search_region())
         return self._match_on_roblox(frame, tpl, origin)
 
     def find_custom_popup(self, fast=False):
@@ -602,8 +716,7 @@ class BaseLogic:
                 hit = self.find_popup(pp)
             else:
                 if shared is None:
-                    region = self._popup_search_region(fast)
-                    shared = (cv2.cvtColor(self.utils.capture_screen_bgr(region), cv2.COLOR_BGR2GRAY), region[:2])
+                    shared = self._grab_gray(self._popup_search_region(fast))
                 hit = self.find_popup(pp, *shared)
             if hit:
                 return (pp,) + hit
@@ -679,7 +792,8 @@ class BaseLogic:
         n, until = self._pp_backoff.get(key, (0, 0.0))
         if now < until:
             return True
-        self._pp_backoff[key] = (n + 1, now + (min(30, 2 ** (n - 2)) if n >= 3 else 0))
+        # 0.8 s: the pop up is still fading when the next look comes
+        self._pp_backoff[key] = (n + 1, now + (min(30, 2 ** (n - 2)) if n >= 3 else 0.8))
         if n == 3:
             self.app.log("This pop up is still there after 3 clicks - trying less often. Check its click spot "
                          "on the Pop Up page.")
@@ -701,6 +815,7 @@ class BaseLogic:
                 EventWatcher.focus_window(target, timeout=1.0)
                 time.sleep(0.15)
             self.human_click(cx, cy, duration=0.15)
+            time.sleep(0.15)                        # let Roblox take the click before the cursor leaves
             RobloxInputDriver.move_to(old_x, old_y)
             from utils import roblox_windows
             if prev and prev != ctypes.windll.user32.GetForegroundWindow() and prev in [h for h, _ in roblox_windows()]:

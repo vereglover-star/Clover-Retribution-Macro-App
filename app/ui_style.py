@@ -544,8 +544,8 @@ def general_settings(parent, settings):
     t.pack(anchor="w", padx=8, pady=(6, 2))
     help_box(mk, "Wait before each click: after the mouse arrives on a button, the macro waits this long before "
                  "clicking, so Roblox notices the mouse first. Raise it if clicks get missed.\n"
-                 "Keep Roblox in focus: if another window comes to the front, the macro brings Roblox back "
-                 "before pressing keys.", t)
+                 "Focus: when another window comes to the front the macro pauses all clicks and keys until "
+                 "Roblox is in front again. Tick the box below to have it pull Roblox back to the front instead.", t)
     row = ctk.CTkFrame(mk, fg_color="transparent"); row.pack(anchor="w", padx=12, pady=2)
     ctk.CTkLabel(row, text="Wait before each click", font=(FONT, 12)).pack(side="left")
 
@@ -557,7 +557,9 @@ def general_settings(parent, settings):
     seconds_combo(row, ["0.3", "0.5", "0.75", "1", "1.5", "2"], float(settings.get("click_delay", 1.0)),
                   save_delay).pack(side="left", padx=6)
     ctk.CTkLabel(row, text="s (after the mouse arrives)", font=(FONT, 12), text_color=TEXT_DIM).pack(side="left")
-    _setting_box(mk, settings, "force_roblox_focus", "Keep Roblox in focus (brings it back to the front)")
+    _setting_box(mk, settings, "force_roblox_focus",
+                 "Refocus Roblox by itself (off = pause instead)",
+                 default=False)
     ctk.CTkFrame(mk, fg_color="transparent", height=4).pack()
 
     ck = ctk.CTkFrame(parent, **CARD); ck.pack(fill="x", padx=8, pady=4)

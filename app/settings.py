@@ -26,7 +26,7 @@ def flush_all():
 atexit.register(flush_all)
 
 
-SETTINGS_VERSION = 1
+SETTINGS_VERSION = 2
 
 
 def fill_defaults(s):
@@ -43,7 +43,23 @@ def _migrate_1(s):
         hk["test_open"] = "f7"
 
 
-MIGRATIONS = {1: _migrate_1}
+def _migrate_2(s):
+    """Upgrade for the detection / capture rework (a copy of the old file is kept as
+    settings.json.v1.bak by _migrate):
+    * Clover Training / Study Again become variant lists; the existing captures are variant I.
+    * focus: the macro now pauses when Roblox loses focus instead of pulling it back (old behaviour
+      can be turned on again in Settings).
+    * new capture / scan settings with safe defaults."""
+    import training_variants
+    training_variants.ensure(s)
+    s["force_roblox_focus"] = False
+    s.setdefault("capture_mode", "auto")
+    s.setdefault("scan_fps", 30)
+    s.setdefault("low_impact_mode", False)
+    s.setdefault("clover_vision", {})
+
+
+MIGRATIONS = {1: _migrate_1, 2: _migrate_2}
 
 
 def get_app_path():

@@ -73,7 +73,8 @@ def start(version=""):
     sys.stdout = _Tee(sys.stdout, fh, lock)
     sys.stderr = _Tee(sys.stderr, fh, lock)
     bits = 64 if sys.maxsize > 2 ** 32 else 32
-    print(f"===== VunVun's Macro {version} started - Python {platform.python_version()} {bits}-bit, "
+    import branding
+    print(f"===== {branding.APP_NAME} v{branding.VERSION} (base {version}) started - Python {platform.python_version()} {bits}-bit, "
           f"{platform.platform()} =====")
 
 
