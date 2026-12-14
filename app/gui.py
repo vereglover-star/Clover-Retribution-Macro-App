@@ -653,7 +653,7 @@ class _CheckOnly:
 NAV_ICONS = {
     "Main": "⌂", "Settings": "✎", "Setup": "✎", "Minigame": "✿", "Areas": "✿", "Clover Clicker": "✿",
     "Fishing Settings": "✎", "Pop Up": "❐", "Events": "♪", "Hotkeys": "⌨", "Statistics": "▤",
-    "Routes": "⤳", "Moves": "✦",
+    "Routes": "⤳", "Moves": "✦", "Union": "◈",
     "Rotation": "⟳", "Skill Combo": "⇉", "Items": "❖", "Timers": "⧖", "General": "⚙", "Options": "≡", "Logs": "▤",
     "Clovers": "✿", "Detection": "◎", "__settings": "⚙",
 }
@@ -848,12 +848,13 @@ class SidebarNav:
             page.lower()
         return page
 
-    def add_simple(self, names):
-        """Home, Setup and Stats in the sidebar; the rest as tabs on one "Settings" page."""
-        self.labels = SIMPLE_LABELS
-        primary = [n for n in SIMPLE_PRIMARY if n in names]
+    def add_simple(self, names, primary=None, order=None, labels=None):
+        """A few main pages in the sidebar; the rest as tabs on one "Settings" page."""
+        self.labels = labels or SIMPLE_LABELS
+        order = order or SIMPLE_ORDER
+        primary = [n for n in (primary or SIMPLE_PRIMARY) if n in names]
         rest = sorted((n for n in names if n not in primary),
-                      key=lambda n: SIMPLE_ORDER.index(n) if n in SIMPLE_ORDER else 99)
+                      key=lambda n: order.index(n) if n in order else 99)
         for n in primary:
             self.add(n)
         if rest:

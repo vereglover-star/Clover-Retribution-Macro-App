@@ -14,6 +14,8 @@ from pynput.mouse import Button, Controller as MouseController
 from utils import SpatialUtils, RobloxInputDriver, is_roblox_title
 from settings import get_base_path
 
+from aimlock import AimLock
+
 TEMPLATE_DIR = os.path.join(get_base_path(), "smart_templates")
 
 DEFAULT_MOVE = {
@@ -37,17 +39,27 @@ MEDITATION_DEFAULT = {
     "waits": {},
 }
 
+AIM_LOCK_DEFAULT = {"enabled": False, "settle": 1.0}
+RETURN_HOME_DEFAULT = {"enabled": False}
 ANTI_SHAKE_DEFAULT = {"enabled": False, "every": 30, "key": ",", "between": 1.0, "after": 0.5,
                       "check_region": [0, 0, 0, 0]}
-ANTI_SHAKE_REF = os.path.join(TEMPLATE_DIR, "anti_shake_skilltree.png")
+# the skill tree is recognised by its "Skill Points" label and closed, if the key won't do it, by its red X
+HUD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud")
+TREE_SETTLE = 1.0       # the tree needs this long to open or close before it can be judged
 
 MANA_SKIN_DEFAULT = {"enabled": False, "every": 300, "between": 1.0}
 RESET_LAG_DEFAULT = {"enabled": False, "every": 30, "text": "Main Menu", "wait": 1.0}
 RESET_LAG_PIC = os.path.join(TEMPLATE_DIR, "reset_lag_menu_button.png")
 
+# Devil union training. The purple bar is only on screen while the union is on, and the key is a toggle, so
+# the macro only presses it when the bar is gone and the refill time has passed. "wait" is how long the
+# macro waits for a full refill (measured at about seven and a half minutes).
+UNION_DEFAULT = {"enabled": False, "key": "t", "wait": 480}
+
 DEFAULT_SMART = {
     "hotkey": "f6",
     "only_when_focused": True,
+    "union": dict(UNION_DEFAULT),
     "rotation": {
         "enabled": True, "region": [0, 0, 0, 0], "slot_count": 8,
         "threshold": 0.85, "tick": 0.1, "cast_delay": 0.25, "moves": [],
@@ -203,7 +215,7 @@ class SmartMacroLogic:
         out = []
         if rot.get("enabled") and not any(m.get("enabled", True) and m.get("key") for m in self.moves()):
             out.append({"id": "skill_no_keys", "block": False, "short": "No slot has a key", "go": ("Rotation", "skill_slots"),
-                        "text": "Rotation is on but no slot has a key yet - type each move's key on its slot (Rotation page)."})
+                        "text": "Rotation is on but no slot has a key yet - type each move's key on its slot (Moves page)."})
         if self.target_on():
             if not rot.get("enabled"):
                 out.append({"id": "skill_target_rot", "block": True, "short": "Target needs Rotation on",
@@ -505,6 +517,8 @@ class SmartMacroLogic:
             _, corr, _, (x, y) = cv2.minMaxLoc(res)
             if best is None or corr > best[0]:
                 best = (float(corr), a[y:y + h, x:x + w], b)
+            if best is not None and best[0] >= 0.93:
+                break                       # already a clear match: don't try the other sizes
         if best is None:
             return None
         corr, win, b = best
@@ -604,7 +618,7 @@ class SmartMacroLogic:
         img = self.utils.capture_screen_bgr(reg)
         slots = self.find_hotbar_slots(img) if img is not None else []
         if not slots:
-            self.app.log("Auto-find: couldn't see the hotbar - set it with Hotbar region instead.")
+            self.app.log("Auto-find: couldn't see the hotbar - use Draw it on the Moves page instead.")
             return None
         filled = max((i for i, s in enumerate(slots, start=1) if s[4]), default=0)
         if not filled:
@@ -700,7 +714,8 @@ class SmartMacroLogic:
         self.app.settings.save()
         return results
 
-    def read_slots(self):
+    def read_slots(self, only=None):
+        """{slot: match score}. `only` limits the (costly) matching to those slot numbers."""
         regions = self.slot_regions()
         if not regions:
             return {}
@@ -710,13 +725,16 @@ class SmartMacroLogic:
         bar = self.utils.capture_screen_bgr([x1, y1, x2, y2])
         out = {}
         for i, r in enumerate(regions, start=1):
+            if only is not None and i not in only:
+                continue
             crop = around = None
             if bar is not None:
                 crop = bar[r[1] - y1:r[3] - y1, r[0] - x1:r[2] - x1]
                 around = bar[max(0, r[1] - pad - y1):r[3] + pad - y1, max(0, r[0] - pad - x1):r[2] + pad - x1]
             out[i] = self.slot_score(i, crop, around)
             self._track_still(i, crop)
-        self._check_hotbar_moved(out)
+        if only is None or len(out) > 1:
+            self._check_hotbar_moved(out)
         return out
 
     def _check_hotbar_moved(self, scores):
@@ -730,7 +748,7 @@ class SmartMacroLogic:
         elif now - self._lost_since > 10 and now - getattr(self, "_lost_warned", 0) > 120:
             self._lost_warned = now
             self.app.log("None of the slots look like their snapshots - the hotbar moved or changed size "
-                         "(window size / display scaling?). Press Auto find hotbar, then retake the snapshots.")
+                         "(window size / display scaling?). Press Find it on the Moves page, then retake the pictures.")
 
     STILL_READY = 2.5
 
@@ -805,6 +823,9 @@ class SmartMacroLogic:
             return
         self.running = True
         self._last_shake = self._last_mana_skin = self._last_reset_lag = 0
+        # the aim lock takes its picture at the first cast: by then Roblox is in front and you've aimed
+        self._lock_view, self._lock_last, self._lock_lost = None, None, 0
+        self._home_view, self._home_next, self._home_misses = None, 0, 0
         ok = self._popup_logic()
         if ok is not None:
             ok.popup_up = False
@@ -814,6 +835,13 @@ class SmartMacroLogic:
         cfg = self.cfg
         self._threads = []
         parts = []
+        # union training comes first: nothing is cast until the union is on (the union loop lets go)
+        self._union_first = bool(cfg["union"]["enabled"])
+        if cfg["rotation"]["enabled"] or (cfg["union"]["enabled"]):
+            try:
+                self.follow_window()
+            except Exception as e:
+                self.app.log(f"Couldn't check the hotbar position: {e}")
         self._watcher = None
         if self.target_on() or self.aims_at_target():
             self._watcher = self.make_watcher()
@@ -825,11 +853,14 @@ class SmartMacroLogic:
                 self._spawn(self._rotation_loop); parts.append("Rotation")
         if cfg["items"]["enabled"]:
             if not self.items_region():
-                self.app.log("Items: set the hotbar region (Rotation page) or a scan area first.")
+                self.app.log("Items: set the hotbar (Moves page) or a scan area first.")
             else:
                 self._spawn(self._items_loop); parts.append("Items")
         if cfg["combos"]["enabled"]:
             self._hook_combos(); parts.append("Combos")
+        self.union_state = ("off", "")
+        if cfg["union"]["enabled"]:
+            self._spawn(self._union_loop); parts.append("Devil union")
         self._spawn(self._ok_loop)
         self.app.log(f"Running: {', '.join(parts) or 'nothing enabled'}")
         self.app.on_state_change(True)
@@ -871,6 +902,283 @@ class SmartMacroLogic:
                 if not self.running:
                     return
                 time.sleep(0.25)
+
+    # ---- devil union -------------------------------------------------------------------------
+    UNION_HEIGHT = 0.098            # the bar's full height, as a share of the Roblox window's height
+
+    def union_progress(self):
+        """0..1 for the screen: the bar while the union is on, the estimated refill while it's off."""
+        fill = getattr(self, "union_fill_seen", None)
+        if fill is not None:
+            return fill
+        off = getattr(self, "_union_st", {}).get("off_since")
+        return min(1.0, (time.time() - off) / float(self.union()["wait"])) if off else 0.0
+
+    def union(self):
+        d = self.cfg["union"]
+        for k, v in UNION_DEFAULT.items():
+            d.setdefault(k, v)
+        return d
+
+    @classmethod
+    def union_fill_in(cls, img, window_h):
+        """How full the purple union bar is (0..1) in a picture of the area right of the health bar,
+        or None when there's no bar. The HUD scales with the window height, so sizes are shares of it."""
+        if img is None or not img.size or window_h <= 0:
+            return None
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[..., 0] >= 122) & (hsv[..., 0] <= 140) &
+                (hsv[..., 1] >= 150) & (hsv[..., 2] >= 45)).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        best = None
+        for i in range(1, n):
+            x, y, w, h, area = (int(v) for v in stats[i])
+            # a narrow upright bar: the right width, solid, and not wider than it is tall unless nearly empty
+            if not (0.009 * window_h <= w <= 0.024 * window_h) or h > 0.115 * window_h or area < w * h * 0.7:
+                continue
+            if best is None or area > best[4]:
+                best = (x, y, w, h, area)
+        if best is None:
+            return 0.0 if cls._union_track_in(hsv, window_h) else None
+        return min(1.0, best[3] / (cls.UNION_HEIGHT * window_h))
+
+    @staticmethod
+    def _union_track_in(hsv, window_h):
+        """True when the bar's empty grey track is there: a tall, narrow, plain grey upright shape."""
+        grey = ((hsv[..., 1] <= 20) & (hsv[..., 2] >= 72) & (hsv[..., 2] <= 90)).astype(np.uint8)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(grey)
+        for i in range(1, n):
+            x, y, w, h, area = (int(v) for v in stats[i])
+            if 0.009 * window_h <= w <= 0.024 * window_h and 0.075 * window_h <= h <= 0.115 * window_h \
+                    and area >= w * h * 0.75:
+                return True
+        return False
+
+    def union_region(self, rect):
+        l, t, r, b = rect
+        h, cx = b - t, (l + r) // 2
+        return [int(cx + 0.22 * h), int(b - 0.26 * h), int(cx + 0.34 * h), int(b - 0.07 * h)]
+
+    def union_reading(self):
+        from utils import _roblox_rects
+        rects = dict(_roblox_rects())
+        if not rects:
+            return None
+        rect = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()))
+        return self.union_fill_in(self.utils.capture_screen_bgr(self.union_region(rect)), rect[3] - rect[1])
+
+    @staticmethod
+    def hud_in(img):
+        """True when the red health bar is where it should be, so a missing union bar really means "off"."""
+        if img is None or not img.size:
+            return False
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        red = ((hsv[..., 0] <= 8) | (hsv[..., 0] >= 170)) & (hsv[..., 1] >= 90) & (hsv[..., 2] >= 70)
+        return float(red.mean(axis=1).max()) >= 0.6
+
+    @staticmethod
+    def hud_frame_in(img, window_h):
+        """True when a gold end of the health bar's frame is in the strip across the bottom middle of the
+        window. The frame looks the same however much health is left."""
+        if img is None or not img.size or window_h <= 0:
+            return False
+        scale = 991.0 / window_h                  # the pictures were taken from a 991 px high window
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        half = img.shape[1] // 2
+        for name, part in (("left", img[:, :half]), ("right", img[:, half:])):
+            cap = cv2.imread(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud", f"health_{name}.png"))
+            if cap is None or part.shape[0] < cap.shape[0] or part.shape[1] < cap.shape[1]:
+                continue
+            if cv2.matchTemplate(part, cap, cv2.TM_CCOEFF_NORMED).max() >= 0.7:
+                return True
+        return False
+
+    def hud_visible(self):
+        from utils import _roblox_rects
+        rects = dict(_roblox_rects())
+        if not rects:
+            return False
+        l, t, r, b = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()))
+        h, cx = b - t, (l + r) // 2
+        if self.hud_frame_in(self.utils.capture_screen_bgr(
+                [int(cx - 0.29 * h), int(b - 0.20 * h), int(cx + 0.29 * h), int(b - 0.13 * h)]), h):
+            return True
+        return self.hud_in(self.utils.capture_screen_bgr(
+            [int(cx - 0.22 * h), int(b - 0.19 * h), int(cx - 0.02 * h), int(b - 0.14 * h)]))
+
+    # a press the game ignored (it can do that mid-move) is tried again quickly, then once a minute
+    UNION_QUICK_TRIES, UNION_RETRY, UNION_SLOW_RETRY = 4, 6, 60
+    UNION_DRAIN = 220               # seconds a full bar lasts
+    UNION_NO_HUD = 30               # after this long, stop waiting to recognise the health bar
+    UNION_FIRST_LIMIT = 60          # the longest the moves are held back at Start
+    UNION_CAST_GAP = 3.0            # the game ignores the key while a move is still animating
+
+    def union_step(self, now, fill, st, hud=True):
+        """Decide what to do from one reading. `st` carries what happened between calls.
+        Returns (press the key?, state, note). Never presses while the bar is on screen."""
+        d = self.union()
+        key = str(d["key"]).upper()
+        since_press = now - st["pressed"] if st.get("pressed") is not None else None
+        if fill is not None:
+            st.pop("hidden", None)
+            st["glimpses"] = st.get("glimpses", 0) + 1
+            # while refilling, one purple flash from a spell must not restart the whole wait
+            if "off_since" in st and (since_press is None or since_press > 10) and st["glimpses"] < 3:
+                return False, "unsure", "checking the union bar"
+            st.pop("off_since", None)
+            st.pop("blind", None)
+            st["seen"], st["tries"], st["early"] = True, 0, False
+            st["last_fill"], st["seen_at"] = fill, now
+            return False, "on", f"on - {fill * 100:.0f}% left"
+        st["glimpses"] = 0
+        if hud:
+            st.pop("blind", None)
+        elif now - st.setdefault("blind", now) < self.UNION_NO_HUD:
+            # death screen, loading or a menu; low health also looks like this, so don't wait for ever
+            st.pop("hidden", None)
+            return False, "unsure", "can't see the health bar - waiting"
+        hidden = st.setdefault("hidden", now)
+        if now - hidden < (5 if st.get("seen") or st.get("tries") else 2):
+            return False, "unsure", "looking for the union bar"
+        if st.get("seen") and "off_since" not in st:
+            left = st.get("last_fill", 0) * self.UNION_DRAIN - (hidden - st.get("seen_at", hidden))
+            if left > 20:           # it can't have run out: you died, or it was switched off
+                st["seen"], st["early"], st["tries"] = False, True, 0
+            else:
+                st["off_since"] = hidden
+        if since_press is not None and since_press < self.UNION_RETRY:
+            return False, "starting", f"pressed {key} - waiting for the bar"
+        off = st.get("off_since")
+        if off is not None:
+            left = float(d["wait"]) - (now - off)
+            if left > 0:
+                return False, "refilling", f"refilling - about {self._clock(left)} left"
+        tries = st.get("tries", 0)
+        gap = 0 if not tries else self.UNION_RETRY if tries < self.UNION_QUICK_TRIES else self.UNION_SLOW_RETRY
+        if since_press is None or since_press >= gap:
+            first = "union stopped early - switching it back on" if st.get("early") else "switching the union on"
+            note = first if not tries else f"no bar yet - pressing again (try {tries + 1})"
+            return True, "starting", note
+        return False, "waiting", f"no bar after pressing {key} - trying again in {self._clock(gap - since_press)}"
+
+    @staticmethod
+    def _clock(seconds):
+        return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+    def _union_press(self, key):
+        """Hold the moves back for a moment so the game isn't busy casting when the key arrives."""
+        self._union_pressing = True
+        try:
+            self._wait(0.5)
+            with RobloxInputDriver._lock:           # let a move that is being cast finish
+                pass
+            left = self.UNION_CAST_GAP - (time.time() - getattr(self, "_cast_ended", 0))
+            if left > 0:
+                self._wait(min(left, self.UNION_CAST_GAP))
+            self._wait_not_busy()
+            if not self.running or getattr(self, "_meditating", False):
+                return False
+            with RobloxInputDriver._lock:
+                self._press(key)
+            self._wait(0.5)
+            return True
+        finally:
+            self._union_pressing = False
+
+    def _union_loop(self):
+        st, was_on, said_off = {}, False, None
+        self._union_st = st
+        self._union_pressing = False
+        held_since = None
+        while self.running:
+            try:
+                if not self._focused():
+                    self.union_state = ("paused", "waiting for Roblox to be in front")
+                    st.pop("hidden", None)
+                    self._wait(1.0); continue
+                if self.popup_up():
+                    st.pop("hidden", None)
+                    self._wait(1.0); continue
+                self.union_fill_seen = self.union_reading()
+                hud = self.union_fill_seen is not None or self.hud_visible()
+                press, state, note = self.union_step(time.time(), self.union_fill_seen, st, hud)
+                if press and not getattr(self, "_meditating", False):
+                    key = self.union()["key"]
+                    if self._union_press(key):
+                        st["pressed"], st["tries"] = time.time(), st.get("tries", 0) + 1
+                        self.app.log(f"Devil union: {note} [{str(key).upper()}]")
+                        was_on = False          # say so again once the bar is back
+                if state == "on" and not was_on:
+                    self.app.log(f"Devil union is on ({self.union_fill_seen * 100:.0f}% full).")
+                    was_on = True
+                if st.get("off_since") is not None and st["off_since"] != said_off:
+                    said_off, was_on = st["off_since"], False
+                    self.app.log(f"Devil union ran out - switching it on again in about "
+                                 f"{self._clock(self.union()['wait'])}.")
+                self.union_state = (state, note)
+                if getattr(self, "_union_first", False):
+                    held_since = held_since or time.time()
+                    gave_up = (st.get("tries", 0) >= self.UNION_QUICK_TRIES and state == "waiting") \
+                        or time.time() - held_since >= self.UNION_FIRST_LIMIT
+                    if state == "on" or gave_up:
+                        self._union_first = False
+                        if gave_up and state != "on":
+                            self.app.log("Devil union wouldn't switch on (it may still be refilling) - starting "
+                                         "your moves, and it keeps trying.")
+                self._wait(1.0)
+            except Exception as e:
+                self.app.log(f"Devil union error: {e}")
+                self._union_first = False          # never leave the moves stuck behind an error
+                self._wait(5.0)
+
+    # ---- follow the hotbar when the window changes (laptops, other resolutions) ----------------
+    def follow_window(self):
+        """If none of the saved slot pictures match where the hotbar was set, look for the hotbar in the
+        Roblox window again and move the saved areas with it. Nothing changes unless the match improves."""
+        rot = self.cfg["rotation"]
+        if not rot.get("enabled") or not self.slot_regions():
+            return False
+        slots = [i for i in range(1, len(self.moves()) + 1) if self.has_template(i)]
+        if not slots:
+            return False
+
+        def score():
+            return sum(1 for v in self.read_slots(slots).values() if v is not None and v >= 0.7)
+        before = score()
+        if before >= max(1, len(slots) // 2):
+            return False
+        from utils import _roblox_rects
+        rects = dict(_roblox_rects())
+        rect = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()), None)
+        if rect is None:
+            return False
+        img = self.utils.capture_screen_bgr(list(rect))
+        found = self.find_hotbar_slots(img) if img is not None else []
+        n = len(self.moves())
+        if len(found) < n:
+            return False
+        old = self._full_boxes()
+        new = [[rect[0] + x, rect[1] + y, rect[0] + x + w, rect[1] + y + h] for x, y, w, h, _ in found[:n]]
+        pitch = (new[-1][0] - new[0][0]) / max(1, n - 1) if n > 1 else new[0][2] - new[0][0]
+        width = new[0][2] - new[0][0]
+        saved = copy.deepcopy((rot.get("region"), rot.get("slot_boxes"), rot.get("slot_boxes_for"),
+                               [m.get("box") for m in rot["moves"]]))
+        x1 = new[0][0] - (pitch - width) / 2
+        rot["region"] = [int(x1), int(min(b[1] for b in new)), int(x1 + pitch * n), int(max(b[3] for b in new))]
+        rot["slot_boxes"], rot["slot_boxes_for"] = new, list(rot["region"])
+        for m in rot["moves"]:
+            m["box"] = None
+        self._templates.clear()
+        if score() <= before:
+            rot["region"], rot["slot_boxes"], rot["slot_boxes_for"] = saved[0], saved[1], saved[2]
+            for m, box in zip(rot["moves"], saved[3]):
+                m["box"] = box
+            self._templates.clear()
+            return False
+        self.app.settings.save()
+        self.app.log("The hotbar had moved (window size changed) - found it again.")
+        return True
 
     def _sequence(self, fn, *a):
         busy = self.__dict__.setdefault("_busy", threading.Event())
@@ -1090,7 +1398,7 @@ class SmartMacroLogic:
         if not self._reset_lag_alive():
             return False
         if not hit:
-            self.app.log("Reset lag: menu button not found (capture it on the Rotation page) - skipped.")
+            self.app.log("Reset lag: menu button not found (capture it in Settings, Timers) - skipped.")
             return False
         RobloxInputDriver.glide_click(*hit)
         self._wait_any(wait)
@@ -1132,58 +1440,84 @@ class SmartMacroLogic:
         self._wait(max(0.0, float(d.get("between", 1.0) or 0)))
         with RobloxInputDriver._lock:
             self._press(key)
-        self._wait(max(0.0, float(d.get("after", 0.5) or 0)))
-        for _ in range(2):
-            if self.anti_shake_back_to_normal() is not False:
-                break
-            self.app.log("Anti screen-shake: in skill tree - pressing ',' once more.")
-            with RobloxInputDriver._lock:
-                self._press(key)
-            self._wait(max(0.5, float(d.get("after", 0.5) or 0)))
+        self._wait(max(TREE_SETTLE, float(d.get("after", 0.5) or 0)))
+        self.close_skill_tree()
         self._last_shake = time.time()
 
-    def save_anti_shake_ref(self):
-        r = self.anti_shake().get("check_region") or [0, 0, 0, 0]
-        if r[2] <= r[0] or r[3] <= r[1]:
-            return False
-        img = self.utils.capture_screen_bgr(r)
+    @staticmethod
+    def skill_tree_in(img, window_h):
+        """Look for the skill tree in a picture of the top of the Roblox window.
+        Returns (it is open, where its X is in the picture, or None)."""
+        if img is None or not img.size or window_h <= 0:
+            return False, None
+        scale = 991.0 / window_h                  # the pictures were taken from a 991 px high window
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        w = img.shape[1]
+
+        def find(name, x1, x2):
+            pic = cv2.imread(os.path.join(HUD_DIR, name))
+            part = img[:, max(0, x1):x2]
+            if pic is None or part.shape[0] < pic.shape[0] or part.shape[1] < pic.shape[1]:
+                return None
+            _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(part, pic, cv2.TM_CCOEFF_NORMED))
+            if score < 0.75:
+                return None
+            return (int((x + max(0, x1) + pic.shape[1] / 2) / scale), int((y + pic.shape[0] / 2) / scale))
+
+        if find("skill_points.png", w // 2 - 160, w // 2 + 160) is None:
+            return False, None
+        return True, find("skill_close.png", w - 200, w)
+
+    def _see_skill_tree(self):
+        """(open, where its X is on the screen); open is None when the window can't be seen."""
+        from utils import _roblox_rects
+        rects = dict(_roblox_rects())
+        if not rects:
+            return None, None
+        l, t, r, b = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()))
+        img = self.utils.capture_screen_bgr([l, t, r, t + int((b - t) * 0.16)])
         if img is None or not img.size:
-            return False
-        os.makedirs(TEMPLATE_DIR, exist_ok=True)
-        return bool(cv2.imwrite(ANTI_SHAKE_REF, img))
+            return None, None
+        up, x = self.skill_tree_in(img, b - t)
+        return up, None if x is None else (l + x[0], t + x[1])
+
+    def in_skill_tree(self):
+        return self._see_skill_tree()[0]
+
+    def close_skill_tree(self):
+        """Make sure the skill tree is shut. The game can ignore the key mid-move, so it is checked and
+        pressed again, and after that its X is clicked. Returns False if it is still open."""
+        d = self.anti_shake()
+        key = (d.get("key") or ",").strip() or ","
+        settle = max(TREE_SETTLE, float(d.get("after", 0.5) or 0))
+        for attempt in range(4):
+            up, x = self._see_skill_tree()
+            if up is not True:
+                return True
+            if attempt < 2 or x is None:
+                self.app.log(f"Skill tree is open - pressing '{key}' to close it.")
+                with RobloxInputDriver._lock:
+                    self._press(key)
+            else:
+                self.app.log("Skill tree is still open - clicking its X.")
+                with RobloxInputDriver._lock:
+                    RobloxInputDriver.glide_click(*x)
+            time.sleep(settle)
+        if self.in_skill_tree() is not True:
+            return True
+        self.app.log("The skill tree would not close.")
+        return False
 
     def leave_skill_tree(self):
         if not self.anti_shake().get("enabled"):
             return False
         if time.time() - getattr(self, "_tree_check", 0) < 0.5:
             return False
-        self._tree_check = time.time()
         if self.in_skill_tree() is not True:
+            self._tree_check = time.time()          # only "shut" is remembered: an open tree is looked at again
             return False
-        d = self.anti_shake()
-        key = (d.get("key") or ",").strip() or ","
-        self.app.log(f"Still in skill tree - pressing '{key}' before casting.")
-        with RobloxInputDriver._lock:
-            self._press(key)
-        self._wait(max(0.5, float(d.get("after", 0.5) or 0)))
+        self.close_skill_tree()
         return True
-
-    def in_skill_tree(self):
-        r = self.anti_shake().get("check_region") or [0, 0, 0, 0]
-        if r[2] <= r[0] or r[3] <= r[1] or not os.path.exists(ANTI_SHAKE_REF):
-            return None
-        ref = cv2.imread(ANTI_SHAKE_REF)
-        now = self.utils.capture_screen_bgr(r)
-        if ref is None or now is None or not now.size:
-            return None
-        try:
-            now = cv2.resize(now, (ref.shape[1], ref.shape[0]))
-            diff = float(np.mean(np.abs(ref.astype(np.float32) - now.astype(np.float32))))
-            if diff < 20 and self.popup_up(look=True):
-                return None
-            return diff < 20
-        except Exception:
-            return None
 
     def _popup_logic(self):
         return getattr(getattr(self.app, "ok_page", None), "logic", None)
@@ -1206,14 +1540,45 @@ class SmartMacroLogic:
         return None if t is None else not t
 
     def med(self):
-        d = self.cfg["rotation"].setdefault("meditation", {})
+        """Meditation settings. Your keys and what you hold don't change with your magic, so all loadouts
+        share them (they used to be saved per loadout, and switching silently changed them)."""
+        d = self.cfg.get("meditation")
+        if d is None:
+            d = self.cfg["meditation"] = copy.deepcopy(self.cfg["rotation"].get("meditation") or {})
         for k, v in MEDITATION_DEFAULT.items():
             d.setdefault(k, copy.deepcopy(v))
         return d
 
+    def auto_mana_region(self):
+        """Where the mana bar is on the standard HUD (it scales with the window height)."""
+        from utils import _roblox_rects
+        rects = dict(_roblox_rects())
+        if not rects:
+            return None
+        l, t, r, b = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()))
+        h, cx = b - t, (l + r) // 2
+        return [int(cx - 0.196 * h), int(b - 0.133 * h), int(cx + 0.2 * h), int(b - 0.115 * h)]
+
+    def mana_region(self):
+        """The area you drew if it still sits on the mana bar, otherwise the standard place (so a
+        changed window size doesn't leave the macro reading the wrong spot)."""
+        own, auto = self.med()["region"], self.auto_mana_region()
+        drawn = own[2] > own[0] and own[3] > own[1]
+        if auto is None:
+            return own if drawn else None
+        if drawn:
+            w = min(own[2], auto[2]) - max(own[0], auto[0])
+            h = min(own[3], auto[3]) - max(own[1], auto[1])
+            if w > 0.7 * (auto[2] - auto[0]) and h > 0:
+                return own
+        return auto
+
     def mana_reading(self):
-        r = self.med()["region"]
-        if not (r[2] > r[0] and r[3] > r[1]):
+        # while another window covers Roblox the screen shows that window, which reads as "no mana"
+        if self.cfg.get("only_when_focused", True) and not self._focused():
+            return None
+        r = self.mana_region()
+        if r is None:
             return None
         img = self.utils.capture_screen_bgr(r)
         if img is None or not img.size:
@@ -1245,6 +1610,9 @@ class SmartMacroLogic:
             rest = grey[int(fill * n):]
             if rest.size and rest.mean() < 0.5:
                 return None
+        # a loading or teleport screen is dark too: only believe "low" while the health bar is on screen
+        if fill < 0.5 and self.auto_mana_region() is not None and not self.hud_visible():
+            return None
         return fill, bool(left_blue), bool(cols[-edge:].mean() >= 0.5) or fill >= 0.97
 
     def mana_empty(self):
@@ -1301,53 +1669,397 @@ class SmartMacroLogic:
         v = d.get("waits", {}).get(name)
         return max(0.0, float(v if v not in (None, "") else d.get("key_delay", 1.0)))
 
+    # The weapon and grimoire keys are switches: pressing one puts the item away OR takes it out, and
+    # nothing on screen says which. So meditation checks the result instead of trusting the key presses:
+    # did the mana start rising? If not, try the other combinations, and afterwards undo exactly what
+    # was pressed, which puts your hands back the way they were.
+    # Mana also comes back while you just stand (about 0.3% a second); meditating is about 1.7%. So it's the
+    # speed that shows you're sitting, not the fact that mana goes up.
+    RISE_RATE = 0.007           # mana a second that only meditating gives
+    RISE_WINDOW = 7.0           # seconds to see it (mana ticks up every 3 s or so)
+
+    def hand_keys(self):
+        d = self.med()
+        return [("weapon", d["weapon_key"]), ("grimoire", d["grimoire_key"])]
+
+    def hand_orders(self):
+        """Which hand keys to press before sitting, in the order to try them."""
+        d = self.med()
+        first = {"weapon": {"weapon"}, "grimoire": {"grimoire"}, "both": {"weapon", "grimoire"}}.get(
+            d.get("out", "weapon"), {"weapon"})
+        orders = [first, {"weapon", "grimoire"}, {"grimoire"}, set(), {"weapon"}]
+        if d.get("hands") is not None:
+            orders.insert(0, set(d["hands"]))       # what worked last time
+        out = []
+        for o in orders:
+            if o not in out:
+                out.append(o)
+        return out
+
+    def _tap(self, key, wait):
+        """Press a key once Roblox is in front (so it can't go to another window), then wait."""
+        while self.running and not self._focused():
+            self._wait(0.5)
+        if not self.running:
+            return False
+        with RobloxInputDriver._lock:
+            self._press(key)
+        return self._wait(wait)
+
+    def _set_hands(self, pressed, want):
+        """Press the hand keys that differ between `pressed` (what we've switched) and `want`."""
+        for name, key in self.hand_keys():
+            if (name in pressed) != (name in want):
+                if not self._tap(key, self.med_wait(("store_" if name in want else "draw_") + name)):
+                    return
+                pressed.symmetric_difference_update({name})
+
+    def _mana_rising(self, window=None):
+        window = window or self.RISE_WINDOW
+        start, end = None, time.time() + window
+        need = max(0.035, self.RISE_RATE * window)
+        while self.running and time.time() < end:
+            r = self.mana_reading()
+            if r:
+                if start is None or r[0] < start:
+                    start = r[0]
+                if r[2] or r[0] - start >= need:
+                    return True
+            self._wait(0.4)
+        return False
+
+    def _sit(self, pressed):
+        d = self.med()
+        if self._mana_rising(3.5):                  # still sitting from before: press nothing
+            return True
+        for want in self.hand_orders():
+            self._set_hands(pressed, want)
+            # twice: if you were already sitting, the first press stood you up
+            for again in (False, True):
+                if not self._tap(d["key"], self.med_wait("sit")):
+                    return False
+                if self._mana_rising():
+                    return True
+            if not self.running:
+                return False
+            self.app.log("   mana isn't rising - trying your weapon / grimoire the other way")
+        return False
+
+    def _fill_up(self):
+        """Wait, sitting, until the mana is full. Sits down again if something stood you up."""
+        d = self.med()
+        hard_end = time.time() + max(300.0, float(d.get("max_wait", 90) or 90))
+        best, best_t, resat = 0.0, time.time(), 0
+        mark = None                              # (time, mana) the speed is measured from
+        while self.running and time.time() < hard_end:
+            r = self.mana_reading()
+            now = time.time()
+            if r is None:                        # covered window or pop-up: don't count this time
+                best_t, mark = now, None
+            else:
+                if r[2]:
+                    return True
+                if r[0] > best + 0.005:
+                    best, best_t = r[0], now
+                elif now - best_t > 4 and best >= 0.9:
+                    return True
+                if mark is None:
+                    mark = (now, r[0])
+                elif now - mark[0] >= 12:
+                    if r[0] - mark[1] < self.RISE_RATE * 12 and r[0] < 0.9:
+                        if resat >= 3:
+                            break
+                        resat += 1
+                        self.app.log("   you're not meditating any more - sitting down again")
+                        self._tap(d["key"], self.med_wait("sit"))
+                    mark = None
+            self._wait(0.4)
+        r = self.mana_reading()
+        return bool(r and r[0] >= 0.9)
+
     def meditate(self):
         d = self.med()
-        steps = self.meditation_steps()
-        gap = lambda name: self.med_wait(name)
         self._same_slot, self._same_n = None, 0
-        self.app.log("Mana empty → meditating…")
-        self._wait(gap("start"))
-        for k, name in steps["away"]:
-            with RobloxInputDriver._lock:
-                self._press(k)
-            self._wait(gap(name))
-        with RobloxInputDriver._lock:
-            self._press(d["key"])
-        self._wait(gap("sit"))
-        busy = self.__dict__.get("_busy")
-        if busy is not None:
-            busy.clear()
-        try:
-            end = time.time() + float(d.get("max_wait", 90) or 90)
-            best, best_t = 0.0, time.time()
-            while self.running and time.time() < end and not self.mana_full():
-                r = self.mana_reading()
-                if r and r[0] > best + 0.005:
-                    best, best_t = r[0], time.time()
-                elif best >= 0.9 and time.time() - best_t > 4:
-                    break
-                self._wait(0.3)
-        finally:
+        self.app.log("Mana low → meditating…")
+        if self.anti_shake().get("enabled"):
+            self.close_skill_tree()             # the meditate key does nothing with the skill tree up
+        self._wait(self.med_wait("start"))
+        pressed = set()
+        sat = self._sit(pressed)
+        full = False
+        if sat:
+            if pressed or d.get("hands") is None:
+                d["hands"] = sorted(pressed)
+                self.app.settings.save()
+            busy = self.__dict__.get("_busy")
             if busy is not None:
-                busy.set()
-        if not self.running:
-            return
-        r = self.mana_reading()
-        full = self.mana_full() or bool(r and r[0] >= 0.9)
-        with RobloxInputDriver._lock:
-            self._press(d["key"])
-        self._wait(gap("stand"))
-        for k, name in steps["back"]:
+                busy.clear()
+            try:
+                full = self._fill_up()
+            finally:
+                if busy is not None:
+                    busy.set()
             if not self.running:
                 return
-            self.app.log(f"   taking out: {k.upper()}")
-            with RobloxInputDriver._lock:
-                self._press(k)
-            self._wait(gap(name))
+            self._tap(d["key"], self.med_wait("stand"))
+        if not self.running:
+            return
+        self._set_hands(pressed, set())          # put your hands back the way they were
         self._same_slot, self._same_n = None, 0
+        if not sat:
+            self._med_retry_at = time.time() + 90
+            self.app.log("Couldn't get your character to meditate - carrying on, will try again in 90 s. "
+                         "Check the Meditate key on the Meditation page.")
+            return
+        self.ensure_can_cast()
         self.app.log("Mana full - back to the rotation." if full else
-                     f"Meditation stopped after {int(float(d.get('max_wait', 90)))} s (mana didn't read as full).")
+                     "Stopped meditating before the mana was full - back to the rotation.")
+
+    # ---- aim lock ---------------------------------------------------------
+    def aim_lock(self):
+        d = self.cfg["rotation"].setdefault("aim_lock", {})
+        for k, v in AIM_LOCK_DEFAULT.items():
+            d.setdefault(k, v)
+        return d
+
+    def _window_shot(self):
+        """(picture of the Roblox window, its rect), or (None, None) while something covers it."""
+        from utils import _roblox_rects
+        if self.cfg.get("only_when_focused", True) and not self._focused():
+            return None, None
+        rects = dict(_roblox_rects())
+        if not rects:
+            return None, None
+        rect = rects.get(getattr(self, "_roblox_hwnd", 0)) or next(iter(rects.values()))
+        return self.utils.capture_screen_bgr(list(rect)), rect
+
+    def aim_lock_remember(self):
+        """Remember the view as it is now: the spot your moves aim at in it is what stays locked."""
+        img, _ = self._window_shot()
+        if img is None or (self.anti_shake().get("enabled") and self.in_skill_tree()):
+            return False                        # never lock on to the skill tree's picture
+        if getattr(self, "_lock_view", None) is None:
+            self._lock_view = AimLock()
+        ok = self._lock_view.remember(img)
+        self._lock_last, self._lock_lost = None, 0
+        return ok
+
+    # ---- walking back to the start spot ------------------------------------
+    WALK_SPEED = 190.0          # screen pixels a second of walking, in a window 991 pixels tall
+
+    def return_home_cfg(self):
+        d = self.cfg["rotation"].setdefault("return_home", {})
+        for k, v in RETURN_HOME_DEFAULT.items():
+            d.setdefault(k, v)
+        return d
+
+    def home_remember(self):
+        """Remember where you stand now, as the place to walk back to."""
+        img, _ = self._window_shot()
+        if img is None:
+            return False
+        view = AimLock(walking=True)
+        if not view.remember(img):
+            return False
+        self._home_view = view
+        return True
+
+    def drift(self):
+        """How far the ground around your character has shifted on screen since the start view:
+        (dx, dy, window height), or None when the view isn't recognised or the camera was turned."""
+        view = getattr(self, "_home_view", None)
+        if view is None:
+            return None
+        img, rect = self._window_shot()
+        m = view.movement(img) if img is not None else None
+        if m is None:
+            return None
+        h, w = rect[3] - rect[1], rect[2] - rect[0]
+        cx, cy = w / 2.0, h * 0.5
+        return (float(m[0, 0] * cx + m[0, 1] * cy + m[0, 2] - cx),
+                float(m[1, 0] * cx + m[1, 1] * cy + m[1, 2] - cy), h)
+
+    def _walk(self, key, seconds):
+        from utils import press_key
+        with RobloxInputDriver._lock:
+            try:
+                press_key(key, True)
+                self._wait(seconds)
+            finally:
+                press_key(key, False)
+
+    def return_home(self):
+        """If something has moved you off your start spot, walk back with short taps, looking after each
+        one. It never walks blind, and gives up as soon as a step makes things worse."""
+        now = time.time()
+        if now < getattr(self, "_home_next", 0):
+            return
+        self._home_next = now + 1.5
+        if getattr(self, "_home_view", None) is None:
+            if self._focused():
+                if self.home_remember():
+                    self.app.log("Start spot remembered.")
+                else:
+                    self._home_next = now + 20
+                    self.app.log("Not enough to see here to remember your start spot (too dark, or mostly sky).")
+            return
+        d = self.drift()
+        if d is None:
+            self._home_misses = getattr(self, "_home_misses", 0) + 1
+            if self._home_misses == 5:
+                self.app.log("Can't see your start spot from here (moved too far, the camera turned, or "
+                             "it got dark), so it isn't walking anywhere. Walk back and it will pick it up again.")
+            return
+        self._home_misses = 0
+        slack = max(24.0, d[2] * 0.03)
+        if max(abs(d[0]), abs(d[1])) <= slack:
+            self._home_next = now + 3.0          # still there: look less often, it costs some CPU
+            return
+        slack *= 0.65                            # once it does walk, get properly close
+        self._wait(0.35)                         # a second look, so a screen shake never makes it walk
+        again = self.drift()
+        if again is None or abs(again[0] - d[0]) > slack or abs(again[1] - d[1]) > slack:
+            self._home_next = time.time() + 0.3
+            return
+        d, stalls = again, 0
+        self.app.log("You were moved - walking back to your start spot.")
+        for _ in range(10):
+            dx, dy, h = d
+            if not self.running or not self._focused():
+                return
+            if abs(dy) >= abs(dx):
+                key, amount = ("s" if dy > 0 else "w"), abs(dy)
+            else:
+                key, amount = ("d" if dx > 0 else "a"), abs(dx)
+            speed = self.WALK_SPEED * h / 991.0
+            self._walk(key, max(0.06, min(0.25, 0.8 * amount / speed)))
+            self._wait(0.45)
+            new = self.drift() or (self._wait(0.5) and self.drift())
+            if not new:
+                break
+            if np.hypot(new[0] - d[0], new[1] - d[1]) > speed * 0.25 * 2 + 30:
+                break                            # a jump no tap could cause: don't trust the reading
+            if abs(new[0] - d[0] if key in "ws" else new[1] - d[1]) > 45.0 * h / 991.0:
+                break                            # it "moved" sideways of the key pressed: a false reading
+            before, after = np.hypot(d[0], d[1]), np.hypot(new[0], new[1])
+            d = new
+            if max(abs(d[0]), abs(d[1])) <= slack:
+                self.app.log("Back on your start spot.")
+                self._home_next = time.time() + 1.5
+                return
+            stalls = stalls + 1 if after > before - 6 else 0
+            if after > before + 25 or stalls >= 2:
+                break
+        self._home_next = time.time() + 30
+        self.app.log("Couldn't get back to the start spot (something in the way, or out of sight). Trying again "
+                     "in 30 s.")
+
+    def locked_point(self, x, y, settle=0.0):
+        """Screen point to use so the cast lands where (x, y) was when the view was remembered. With
+        `settle`, waits up to that long for the shaking to stop. (x, y) unchanged if it can't tell."""
+        lock = getattr(self, "_lock_view", None)
+        if lock is None or lock.ref is None:
+            return x, y
+        end, previous, point = time.time() + settle, None, None
+        while True:
+            img, rect = self._window_shot()
+            matrix = lock.movement(img) if img is not None else None
+            if matrix is not None:
+                size = (rect[2] - rect[0], rect[3] - rect[1])
+                px, py = lock.moved_point(matrix, x - rect[0], y - rect[1], size)
+                point = (px + rect[0], py + rect[1])
+                if previous and abs(point[0] - previous[0]) <= 4 and abs(point[1] - previous[1]) <= 4:
+                    break                                   # two looks agree: the screen is still
+                previous = point
+            if time.time() >= end or not self.running and settle:
+                break
+            self._wait(0.05)
+        if point is not None:
+            self._lock_last, self._lock_lost = (time.time(), point[0] - x, point[1] - y), 0
+            return point
+        last = getattr(self, "_lock_last", None)
+        if last and time.time() - last[0] < 3.0:          # hidden by a flash for a moment
+            return x + last[1], y + last[2]
+        self._lock_lost = getattr(self, "_lock_lost", 0) + 1
+        if self._lock_lost == 1:
+            self._lock_lost_since = time.time()
+        elif (self._lock_lost >= 4 and time.time() - self._lock_lost_since >= 8.0
+              and not self.return_home_cfg()["enabled"] and self.aim_lock_remember()):
+            # gone for good (a dash or a door carried you off): hold the shake steady from here instead
+            self.app.log("Aim lock: your character was moved, so your old spot can't be found. Locked on to "
+                         "the new view - if the aim is off now, aim again and press Start.")
+        return x, y
+
+    def _cast(self, m):
+        with RobloxInputDriver._lock:
+            x, y = m["x"], m["y"]
+            locked = m["mouse_mode"] in ("move", "click") and self.aim_lock()["enabled"]
+            if locked:
+                view = getattr(self, "_lock_view", None)
+                if view is None or view.ref is None:
+                    if self.aim_lock_remember():
+                        self.app.log("Aim lock: locked on to your view.")
+                    elif time.time() - getattr(self, "_lock_logged", 0) > 30:
+                        self._lock_logged = time.time()
+                        self.app.log("Aim lock: not enough scenery in view to lock on to - aiming as usual.")
+                x, y = self.locked_point(x, y, float(self.aim_lock().get("settle", 1.0) or 0))
+            self._aim(m["mouse_mode"], x, y, 0)
+            self._wait(float(m.get("delay_before") or 0))
+            self._press(m["key"])
+            if locked and self.migrate_click(m).get("click"):
+                # the click is what fires the move, so look once more right before it
+                time.sleep(max(0.0, float(m.get("m1_delay", 0.3) or 0) - 0.15))
+                RobloxInputDriver.move_to(*self.locked_point(m["x"], m["y"]))
+                time.sleep(0.08)
+                self._click(m.get("click_btn", "m2"))
+                time.sleep(max(0.0, float(m.get("after_click", 0.1) or 0)))
+            else:
+                self._m1_after(m)
+            self._cast_ended = time.time()
+
+    def _test_move(self):
+        """(slot, move) of a ready move with a picture, to prove that casting works."""
+        moves = list(enumerate(self.moves(), start=1))
+        slots = {i for i, m in moves if m["enabled"] and m["key"] and self.has_template(i)}
+        scores = self.read_slots(slots) if slots else {}
+        for i, m in moves:
+            if i in slots and scores.get(i) is not None and scores[i] >= self.slot_threshold(i):
+                return i, m
+        return None
+
+    def _casts(self, slot, m):
+        self._cast(m)
+        self._wait(max(float(m.get("delay_after") or 0), float(self.cfg["rotation"]["cast_delay"])) + 0.4)
+        score = self.read_slots({slot}).get(slot)
+        return score is not None and score < self.slot_threshold(slot)
+
+    def ensure_can_cast(self):
+        """After meditating (or when a move keeps failing): cast one move, and if nothing happens, switch
+        the grimoire / weapon until it does. Returns False only if nothing helped."""
+        pick = self._test_move()
+        if pick is None:
+            self.app.log("Couldn't test casting: none of your move pictures match the hotbar. Pick the loadout "
+                         "for the magic you're using, or take the pictures again (Moves page).")
+            return True                                  # nothing to check with
+        slot, m = pick
+        if self._casts(slot, m):
+            self.cast_count[slot] = self.cast_count.get(slot, 0) + 1
+            self.last_cast[slot] = time.time()
+            return True
+        pressed = set()
+        for want in ({"grimoire"}, {"grimoire", "weapon"}, {"weapon"}):
+            self.app.log("   moves aren't casting - switching your grimoire / weapon")
+            self._set_hands(pressed, want)
+            if not self.running:
+                return False
+            if self._casts(slot, m):
+                self.cast_count[slot] = self.cast_count.get(slot, 0) + 1
+                self.last_cast[slot] = time.time()
+                return True
+        self._set_hands(pressed, set())
+        self.app.log("Moves still don't cast. In Scarlet Awakening (vampire) form normal spells can't be used - "
+                     "press it again to leave the form.")
+        return False
 
     def stuck_check(self, slot):
         d = self.med()
@@ -1360,48 +2072,10 @@ class SmartMacroLogic:
         if self._same_n < limit:
             return
         self._same_n = 0
-        out = d.get("out", "weapon")
-        keys = ([d["weapon_key"]] if out in ("weapon", "both") else []) +                ([d["grimoire_key"]] if out in ("grimoire", "both") else [])
-        self.app.log(f"Same move {limit} times in a row - trying {' / '.join(k.upper() for k in keys)} one at a time.")
-        for k in keys * 2:
-            if not self.running:
-                return
-            with RobloxInputDriver._lock:
-                self._press(k)
-            self._wait(self.med_wait("stuck"))
-            if self._casts_again(slot):
-                self.app.log(f"   pressed {k.upper()} - casting works again.")
-                return
-            self.app.log(f"   pressed {k.upper()} - still not casting.")
-        if not self._looks_seated():
-            self.app.log("   still stuck, but it isn't meditating (mana isn't filling) - not pressing the "
-                         f"meditation key ({d['key']}).")
-            return
-        self.app.log(f"   still stuck - pressing the meditation key ({d['key']}).")
-        with RobloxInputDriver._lock:
-            self._press(d["key"])
-        self._wait(self.med_wait("stuck"))
-
-    def _looks_seated(self):
-        a = self.mana_reading()
-        if a is None:
-            return False
-        self._wait(1.5)
-        b = self.mana_reading()
-        if b is None:
-            return False
-        return b[0] - a[0] >= 0.01 or (a[2] and b[2])
-
-    def _casts_again(self, slot):
-        moves = self.moves()
-        if not 0 < slot <= len(moves) or not moves[slot - 1].get("key"):
-            return False
-        m = moves[slot - 1]
-        with RobloxInputDriver._lock:
-            self._press(m["key"])
-        self._wait(max(float(m.get("delay_after") or 0), float(self.cfg["rotation"]["cast_delay"])))
-        score = self.read_slots().get(slot)
-        return score is not None and score < self.slot_threshold(slot)
+        self.app.log(f"Same move {limit} times in a row - checking your grimoire / weapon.")
+        if not self.ensure_can_cast() and self.running:
+            # last thing: you may still be sitting
+            self._tap(d["key"], self.med_wait("stand"))
 
     def pick_move(self, scores):
         best = None
@@ -1439,10 +2113,15 @@ class SmartMacroLogic:
         while self.running:
             try:
                 rot = self.cfg["rotation"]
-                if not self._focused():
+                if not self._focused() or getattr(self, "_union_first", False):
                     self._wait(0.3); continue
-                if self.med()["enabled"] and self.mana_empty() and self.mana_really_low():
-                    self._sequence(self.meditate)
+                if (self.med()["enabled"] and time.time() >= getattr(self, "_med_retry_at", 0)
+                        and self.mana_empty() and self.mana_really_low()):
+                    self._meditating = True
+                    try:
+                        self._sequence(self.meditate)
+                    finally:
+                        self._meditating = False
                     continue
                 for d, last, run in ((self.mana_skin(), "_last_mana_skin", self.do_mana_skin),
                                      (self.reset_lag(), "_last_reset_lag", self.do_reset_lag)):
@@ -1467,28 +2146,30 @@ class SmartMacroLogic:
                     self._wait(0.2)
                     continue
                 self._popup_wait_logged = False
+                if getattr(self, "_union_pressing", False):
+                    self._wait(0.1); continue
                 if self.leave_skill_tree():
                     continue
                 if self.target_on() and getattr(self, "_watcher", None) is not None and not self._target_step():
                     self._same_slot, self._same_n = None, 0
                     continue
-                pick = self.pick_move(self.read_slots())
+                if self.return_home_cfg()["enabled"]:
+                    self._sequence(self.return_home)
+                watched = {i for i, mv in enumerate(self.moves(), start=1) if mv["enabled"] and mv["key"]}
+                pick = self.pick_move(self.read_slots(watched))
                 if not pick:
-                    self._wait(float(rot["tick"])); continue
+                    # nothing ready: look less often, so a slow PC isn't kept busy by the waiting
+                    self._wait(max(float(rot["tick"]), 0.2)); continue
                 slot, m = pick
                 self._sequence(self.stuck_check, slot)
                 for n in range(max(1, int(m["repeat"]))):
                     if not self.running:
                         return
-                    with RobloxInputDriver._lock:
-                        self._aim(m["mouse_mode"], m["x"], m["y"], 0)
-                        self._wait(float(m.get("delay_before") or 0))
-                        self._press(m["key"])
-                        self._m1_after(m)
+                    self._cast(m)
                     if n < int(m["repeat"]) - 1:
                         self._wait(max(0.05, float(m.get("repeat_delay") or 0.15)))
                 self._wait(max(float(m.get("delay_after") or 0), float(rot["cast_delay"])))
-                score = self.read_slots().get(slot)
+                score = self.read_slots({slot}).get(slot)
                 if score is not None and score >= self.slot_threshold(slot):
                     self.app.log(f"{m['name'] or 'Slot ' + str(slot)}: still ready, retrying")
                     continue
@@ -1497,7 +2178,9 @@ class SmartMacroLogic:
                 self.cast_count[slot] = self.cast_count.get(slot, 0) + 1
                 self.app.log(f"Cast {m['name'] or 'slot ' + str(slot)} [{m['key']}]")
             except Exception as e:
-                self.app.log(f"Rotation error: {e}")
+                if time.time() - getattr(self, "_error_logged", 0) > 10:
+                    self._error_logged = time.time()
+                    self.app.log(f"Rotation error: {e}")
                 self._wait(0.5)
 
     def _hook_combos(self):
@@ -1584,7 +2267,7 @@ class SmartMacroLogic:
         showing, last_used = set(), {}
         while self.running:
             try:
-                if not self._focused():
+                if not self._focused() or getattr(self, "_union_first", False):
                     self._wait(0.3); continue
                 self._wait_not_busy()
                 hits = self.match_items(self.read_items())

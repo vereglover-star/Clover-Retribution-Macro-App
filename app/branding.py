@@ -4,7 +4,7 @@ Users can personalise the name / accent colours / icon in Settings > Personalize
 "branding" in settings.json). The original attribution below is always shown in About.
 """
 APP_NAME = "yeahhvere's Clover Macro"
-VERSION = "1.4"                  # this copy's own number: raise it with every change (see CHANGELOG.md).
+VERSION = "1.9.4"                  # this copy's own number: raise it with every change (see CHANGELOG.md).
                                  # main.VERSION stays the original's, which the update check compares.
 FORK = True                      # this copy has its own changes: upstream updates must not overwrite app/
 BASED_ON = "VunVun's Macro v6.5.2"

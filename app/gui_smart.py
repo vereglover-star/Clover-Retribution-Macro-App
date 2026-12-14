@@ -85,6 +85,7 @@ class SmartMacroGUI(StartCheck):
         self._expanded = set()
         self._sfs = {}
         self._switches = {}
+        self._med_switches = []
         self._cards = {}
         import collections
         self._recent = collections.deque(maxlen=20)
@@ -102,37 +103,23 @@ class SmartMacroGUI(StartCheck):
     def save(self):
         self.settings.save()
 
+    PAGES = ("Main", "Rotation", "Union", "Meditation", "Target", "Skill Combo", "Items", "Timers", "Pop Up", "Events",
+             "Settings", "General")
+    LABELS = {"Main": "Home", "Rotation": "Moves", "Union": "Union", "Meditation": "Meditate", "Skill Combo": "Combos",
+              "Pop Up": "Pop-ups", "Events": "Alerts", "Settings": "Macro", "General": "App",
+              "__settings": "Settings"}
+
     def setup_ui(self):
         ctk.set_appearance_mode("dark")
         self.nav = SidebarNav(self.root, self.root.title())
         if self._fitted_width < 920:
             self.root.after_idle(lambda: self.nav.set_collapsed(True))
-        bar = ctk.CTkFrame(self.nav.content, **CARD)
-        bar.pack(fill="x", pady=(0, 8))
-        self.toggle_btn = ctk.CTkButton(bar, text="", width=170, font=(FONT, 13, "bold"), command=self.toggle_with_check)
-        self.toggle_btn.pack(side="left", padx=8, pady=8)
-        self.status_label = ctk.CTkLabel(bar, text="Status: idle", font=(FONT, 12, "bold"), anchor="w")
-        self.status_label.pack(side="left", fill="x", expand=True, padx=8)
-
-        lb = ctk.CTkFrame(self.nav.content, **CARD); lb.pack(fill="x", pady=(0, 8))
-        btn = dict(height=28, font=(FONT, 12), fg_color="#34463d", hover_color="#2a3a33")
-        ctk.CTkLabel(lb, text="Loadout:", font=(FONT, 13, "bold")).pack(side="left", padx=(10, 6), pady=6)
-        self.loadout_menu = ctk.CTkOptionMenu(lb, values=["Default"], width=180, command=self.select_loadout)
-        self.loadout_menu.pack(side="left")
-        ctk.CTkButton(lb, text="New", width=50, command=self.new_loadout, **btn).pack(side="left", padx=(6, 2))
-        ctk.CTkButton(lb, text="Rename", width=64, command=self.rename_loadout, **btn).pack(side="left", padx=2)
-        ctk.CTkButton(lb, text="Delete", width=56, command=self.delete_loadout,
-                      **{**btn, "hover_color": "#b83a2f"}).pack(side="left", padx=2)
-        ctk.CTkButton(lb, text="Export", width=76, command=self.export_loadout, **btn).pack(side="left", padx=(10, 2))
-        ctk.CTkButton(lb, text="Import", width=76, command=self.import_loadout, **btn).pack(side="left", padx=2)
-        self._refresh_loadout_menu()
-        self.on_state_change(False)
-
         NAV_ICONS.setdefault("Target", "◎")
-        self.nav.add_grouped(["Rotation", "Target", "Skill Combo", "Logs", "Items", "Timers", "Events", "Pop Up", "Settings",
-                              "General"], {**NAV_GROUPS, "Settings": "Options", "Target": "Setup"})
+        NAV_ICONS.setdefault("Meditation", "☯")
+        self.nav.add_simple(self.PAGES, primary=("Main", "Rotation", "Union", "Meditation"), order=self.PAGES,
+                            labels=self.LABELS)
         if self.on_back:
-            self.nav.footer_button("←  Back to Menu", self.go_back)
+            self.nav.footer_button("←  All macros", self.go_back)
         self._setup_lines = {}
         for name in ("Rotation", "Skill Combo"):
             lbl = ctk.CTkLabel(self.nav.tab(name), text="", font=(FONT, 12, "bold"), anchor="w", justify="left",
@@ -140,6 +127,8 @@ class SmartMacroGUI(StartCheck):
             lbl.pack(fill="x", padx=12, pady=(6, 0))
             self._setup_lines[name] = lbl
             self.nav.on_show(name, self._refresh_setup_line)
+        self.build_home()
+        self.on_state_change(False)
         self.build_rotation()
         self._mark("skill_slots", self._sfs["Rotation"])
         self._refresh_setup_line()
@@ -152,11 +141,264 @@ class SmartMacroGUI(StartCheck):
 
         from gui import OkPopupPage
         self.ok_page = OkPopupPage(self.root, self.nav.tab("Pop Up"), self.settings, self.log, build=False)
-        for name, fn in (("Pop Up", self.ok_page.build_page), ("Target", self.build_target),
-                         ("Skill Combo", self.build_combos), ("Items", self.build_items),
-                         ("Timers", self.build_timers), ("Settings", self.build_settings), ("Events", events), ("Logs", self.build_run),
+        for name, fn in (("Union", self.build_union), ("Meditation", self.build_meditation), ("Pop Up", self.ok_page.build_page),
+                         ("Target", self.build_target), ("Skill Combo", self.build_combos),
+                         ("Items", self.build_items), ("Timers", self.build_timers),
+                         ("Settings", self.build_settings), ("Events", events),
                          ("General", lambda: general_settings(self._page("General"), self.settings))):
             self.nav.lazy(name, fn)
+        self.nav.prebuild()
+
+    # ---- Home ----
+    def build_home(self):
+        import branding
+        from gui import open_log_file
+        p = fast_scroll_frame(self.nav.tab("Main"), padx=4, pady=4)
+        head = ctk.CTkFrame(p, fg_color="transparent"); head.pack(fill="x", padx=12, pady=(8, 6))
+        ctk.CTkLabel(head, text="Skill Macro", font=(FONT, 18, "bold"), text_color="#f3ecd8").pack(side="left")
+        ctk.CTkLabel(head, text=f"v{branding.VERSION}", font=(FONT, 12), text_color="#a39d86").pack(side="right")
+
+        card = ctk.CTkFrame(p, **CARD); card.pack(fill="x", padx=6, pady=(0, 8))
+        self.state_lbl = ctk.CTkLabel(card, text="Ready", font=(FONT, 18, "bold"), text_color="#f3ecd8",
+                                      anchor="w", height=26)
+        self.state_lbl.pack(fill="x", padx=14, pady=(10, 0))
+        self.status_label = ctk.CTkLabel(card, text="Switch on what you want below, then press Start.",
+                                         font=(FONT, 12), text_color="#a39d86", anchor="nw", justify="left",
+                                         wraplength=520, height=34)
+        self.status_label.pack(fill="x", padx=14, pady=(0, 6))
+        self.toggle_btn = ctk.CTkButton(card, text="", height=44, corner_radius=8, font=(FONT, 16, "bold"),
+                                        command=self.toggle_with_check)
+        self.toggle_btn.pack(fill="x", padx=12, pady=(0, 12))
+
+        grid = ctk.CTkFrame(p, fg_color="transparent"); grid.pack(fill="x", padx=3, pady=(0, 8))
+        self._tiles = {}
+        for col, (key, label) in enumerate((("casts", "Casts"), ("union", "Devil union"), ("timer", "Next timer"))):
+            tile = ctk.CTkFrame(grid, **CARD); tile.grid(row=0, column=col, sticky="nsew", padx=3)
+            ctk.CTkLabel(tile, text=label.upper(), font=(FONT, 10, "bold"), text_color="#a39d86", anchor="w",
+                         height=16).pack(fill="x", padx=9, pady=(6, 0))
+            v = ctk.CTkLabel(tile, text="-", font=(FONT, 12, "bold"), text_color="#f3ecd8", anchor="nw",
+                             justify="left", wraplength=170, width=1, height=36)
+            v.pack(fill="x", padx=9, pady=(1, 6))
+            self._tiles[key] = v
+        grid.grid_columnconfigure((0, 1, 2), weight=1, uniform="tile")
+
+        box = ctk.CTkFrame(p, **CARD); box.pack(fill="x", padx=6, pady=(0, 8))
+        ctk.CTkLabel(box, text="What runs", font=(FONT, 13, "bold"), anchor="w").pack(fill="x", padx=12, pady=(8, 2))
+
+        def row(name, about, page, make_switch):
+            r = ctk.CTkFrame(box, fg_color="transparent"); r.pack(fill="x", padx=12, pady=3)
+            ctk.CTkButton(r, text="Set up", width=64, height=24, font=(FONT, 11), fg_color="#34463d",
+                          hover_color="#2a3a33", command=lambda: self.nav.set(page)).pack(side="right")
+            make_switch(r).pack(side="left")
+            ctk.CTkLabel(r, text=about, font=(FONT, 12), text_color="#a39d86", anchor="w",
+                         width=1).pack(side="left", fill="x", expand=True, padx=8)
+        row("Moves", "casts your moves when they're ready", "Rotation",
+            lambda r: self._switch(r, "Skill rotation", "rotation"))
+        row("Union", "presses T to train your devil union", "Union",
+            lambda r: self._switch(r, "Devil union", "union"))
+        row("Meditation", "refills mana when it runs out", "Meditation", self._meditation_switch)
+        row("Aim lock", "keeps your aim in place when the screen shakes", "Rotation", self._aim_lock_switch)
+        row("Start spot", "walks you back if you get pushed", "Rotation", self._home_switch)
+        ctk.CTkFrame(box, fg_color="transparent", height=5).pack()
+
+        lb = ctk.CTkFrame(p, **CARD); lb.pack(fill="x", padx=6, pady=(0, 8))
+        btn = dict(height=28, font=(FONT, 12), fg_color="#34463d", hover_color="#2a3a33")
+        ctk.CTkLabel(lb, text="Loadout", font=(FONT, 13, "bold")).pack(side="left", padx=(12, 6), pady=8)
+        self.loadout_menu = ctk.CTkOptionMenu(lb, values=["Default"], width=140, command=self.select_loadout)
+        self.loadout_menu.pack(side="left")
+        for text, width, command in (("New", 46, self.new_loadout), ("Rename", 62, self.rename_loadout),
+                                     ("Delete", 54, self.delete_loadout), ("Export", 54, self.export_loadout),
+                                     ("Import", 54, self.import_loadout)):
+            ctk.CTkButton(lb, text=text, width=width, command=command,
+                          **({**btn, "hover_color": "#b83a2f"} if text == "Delete" else btn)).pack(side="left", padx=2)
+        self._refresh_loadout_menu()
+
+        self.run_panel = RunPanel(p, self.root, lambda: self.logic.running,
+                                  [("Casts", lambda: sum(self.logic.cast_count.values()))],
+                                  self.logic.setup_problems, lambda go: self.point_to(*go),
+                                  lambda: open_log_file(self.root), self._recent)
+        self.run_panel.pack(fill="x", padx=2, pady=(0, 8))
+        self._tick_home()
+
+    def _aim_lock_switch(self, parent):
+        d = self.logic.aim_lock()
+
+        def flip():
+            self._set_aim_lock(bool(sw.get()))
+        sw = ctk.CTkSwitch(parent, text="Aim lock", font=(FONT, 13, "bold"), command=flip)
+        if d["enabled"]:
+            sw.select()
+        self.__dict__.setdefault("_lock_switches", []).append(sw)
+        return sw
+
+    def _set_aim_lock(self, on):
+        self.logic.aim_lock()["enabled"] = on
+        self.save()
+        for sw in [w for w in self.__dict__.get("_lock_switches", []) if w.winfo_exists()]:
+            sw.select() if on else sw.deselect()
+
+    def _home_switch(self, parent):
+        d = self.logic.return_home_cfg()
+
+        def flip():
+            d["enabled"] = bool(sw.get())
+            self.save()
+            for other in [w for w in self._home_switches if w.winfo_exists()]:
+                other.select() if d["enabled"] else other.deselect()
+        sw = ctk.CTkSwitch(parent, text="Return to spot", font=(FONT, 13, "bold"), command=flip)
+        if d["enabled"]:
+            sw.select()
+        self.__dict__.setdefault("_home_switches", []).append(sw)
+        return sw
+
+    def build_aim_lock(self, parent):
+        d = self.logic.aim_lock()
+        card = ctk.CTkFrame(parent, **CARD); card.pack(fill="x", pady=4)
+        head = ctk.CTkFrame(card, fg_color="transparent"); head.pack(fill="x", padx=12, pady=(8, 2))
+        ctk.CTkLabel(head, text="Aim lock", font=(FONT, 14, "bold"), text_color="#1c8f52").pack(side="left")
+        self._aim_lock_switch(head).pack(side="right")
+        ctk.CTkLabel(card, text="Stronger than anti screen-shake. Aim, press Start, and it keeps your moves on that "
+                                "spot: it waits out the shake and follows the scenery if the view slides. A move that "
+                                "carries your character far away (like a dash or a door) can't be undone.",
+                     font=(FONT, 12), text_color="#e8dfc5", anchor="w", justify="left",
+                     wraplength=520).pack(fill="x", padx=12, pady=(0, 4))
+        row = ctk.CTkFrame(card, fg_color="transparent"); row.pack(fill="x", padx=12, pady=(0, 8))
+        ctk.CTkLabel(row, text="Wait for the shake, up to", font=(FONT, 12)).pack(side="left")
+        self._pick(row, d, "settle", ["0", "0.5", "1", "1.5", "2"], 58, float).pack(side="left", padx=4)
+        ctk.CTkLabel(row, text="s", font=(FONT, 12)).pack(side="left")
+        ctk.CTkButton(row, text="Test", width=80, **BTN, command=self.test_aim_lock).pack(side="right")
+        self.lock_lbl = ctk.CTkLabel(card, text="", font=(FONT, 12), anchor="w", justify="left", wraplength=520)
+        self.lock_lbl.pack(fill="x", padx=12, pady=(0, 6))
+        home = ctk.CTkFrame(card, fg_color="transparent"); home.pack(fill="x", padx=12, pady=(0, 4))
+        self._home_switch(home).pack(side="left")
+        ctk.CTkLabel(card, text="If you get hit or pushed, it taps W A S D to walk you back to where you started, "
+                                "while the Skill rotation runs. It only walks while it can still recognise your "
+                                "start view, so it works for short pushes, not being thrown far. Don't turn the "
+                                "camera after pressing Start.",
+                     font=(FONT, 12), text_color="#a39d86", anchor="w", justify="left",
+                     wraplength=520).pack(fill="x", padx=12, pady=(0, 10))
+
+    def test_aim_lock(self):
+        """Lock on, wait, and say how far the view moved. Moves and clicks nothing."""
+        self.lock_lbl.configure(text="Switching to Roblox - shake or turn the camera a little…",
+                                text_color="#cfc6ab")
+
+        def run():
+            from utils import go_to_roblox
+            lg = self.logic
+            hwnd = go_to_roblox(self.log)
+            if not hwnd:
+                return
+            lg._roblox_hwnd = hwnd
+            time.sleep(0.6)
+            if not lg.aim_lock_remember():
+                self._safe_set(self.lock_lbl, text="Not enough scenery to lock on to - look at ground or walls "
+                                                   "rather than sky.", text_color="#f08a7e")
+                return
+            time.sleep(4.0)
+            img, rect = lg._window_shot()
+            matrix = lg._lock_view.movement(img) if img is not None else None
+            if matrix is None:
+                self._safe_set(self.lock_lbl, text="Locked on, then lost it: the view changed too much.",
+                               text_color="#e6b84f")
+                return
+            w, h = rect[2] - rect[0], rect[3] - rect[1]
+            px, py = lg._lock_view.moved_point(matrix, w / 2, h * 0.4, (w, h))
+            self._safe_set(self.lock_lbl, text=f"Working: in 4 s your view moved {px - w // 2:+d}, "
+                                               f"{py - int(h * 0.4):+d} pixels and the lock followed it.",
+                           text_color="#7ee0a6")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _meditation_switch(self, parent):
+        d = self.logic.med()
+
+        def flip():
+            self._set_meditation(bool(sw.get()))
+        sw = ctk.CTkSwitch(parent, text="Meditation", font=(FONT, 13, "bold"), command=flip)
+        if d["enabled"]:
+            sw.select()
+        self._med_switches.append(sw)
+        return sw
+
+    def _union_text(self):
+        if not self.cfg["union"]["enabled"]:
+            return "off"
+        if not self.logic.running:
+            return "starts with Start"
+        state, note = getattr(self.logic, "union_state", ("off", ""))
+        return note or state
+
+    def _tick_home(self):
+        if not self.state_lbl.winfo_exists():
+            return
+        try:
+            running = bool(self.logic.running)
+            left = [(self.logic.timer_due_in(k), n) for k, n in (("anti_shake", "anti shake"),
+                    ("mana_skin", "mana skin"), ("reset_lag", "reset lag"))]
+            left = sorted((t, n) for t, n in left if t is not None)
+            shown = {"casts": str(sum(self.logic.cast_count.values())), "union": self._union_text(),
+                     "timer": f"{left[0][1]} in {int(left[0][0]) // 60}:{int(left[0][0]) % 60:02d}" if left else "none"}
+            for k, v in shown.items():
+                if self._tiles[k].cget("text") != v:
+                    self._tiles[k].configure(text=v)
+            state, colour = ("Running", "#7ee0a6") if running else ("Ready", "#f3ecd8")
+            if running and self.cfg.get("only_when_focused", True):
+                from utils import foreground_roblox
+                if not foreground_roblox():
+                    state, colour = "Paused - click into Roblox", "#e6b84f"
+            if self.state_lbl.cget("text") != state:
+                self.state_lbl.configure(text=state, text_color=colour)
+            self._refresh_union_page()
+        except Exception as e:
+            print(f"Home refresh: {e}")
+        self.root.after(1000, self._tick_home)
+
+    # ---- Devil union ----
+    def build_union(self):
+        d = self.logic.union()
+        p = self._page("Union")
+        card = ctk.CTkFrame(p, **CARD); card.pack(fill="x", pady=4)
+        head = ctk.CTkFrame(card, fg_color="transparent"); head.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(head, text="Devil union training", font=(FONT, 16, "bold"),
+                     text_color="#1c8f52").pack(side="left")
+        self._switch(head, "Enabled", "union").pack(side="right")
+        ctk.CTkLabel(card, text="Turns your union on, lets it run out, waits for it to refill and does it again. It "
+                                "works on its own or together with your moves. The bar below shows the union "
+                                "draining, then the wait before it is switched on again (about 8 minutes).",
+                     font=(FONT, 12), text_color="#e8dfc5", anchor="w", justify="left",
+                     wraplength=520).pack(fill="x", padx=12)
+        self._union_note = ctk.CTkLabel(card, text="", font=(FONT, 13, "bold"), text_color="#e6b84f", anchor="w")
+        self._union_note.pack(fill="x", padx=12, pady=(10, 2))
+        self._union_bar = ctk.CTkProgressBar(card, height=12, progress_color="#6a35d0", fg_color="#34463d")
+        self._union_bar.pack(fill="x", padx=12, pady=(0, 10))
+        self._union_bar.set(0)
+        row = ctk.CTkFrame(card, fg_color="transparent"); row.pack(fill="x", padx=12, pady=(0, 10))
+        ctk.CTkLabel(row, text="Union key", font=(FONT, 12, "bold")).pack(side="left", padx=(0, 6))
+        self._entry(row, d, "key", 60, lambda v: v.strip().lower() or "t").pack(side="left")
+        ctk.CTkButton(row, text="Check the bar", width=120, command=self.test_union, **BTN).pack(side="left", padx=10)
+        self._union_test = ctk.CTkLabel(row, text="", font=(FONT, 12), text_color="#a39d86")
+        self._union_test.pack(side="left")
+
+    def test_union(self):
+        """Read the bar once. Sends nothing to the game."""
+        def run():
+            try:
+                fill = self.logic.union_reading()
+                msg = ("No union bar on screen." if fill is None else f"Bar found: {fill * 100:.0f}% full.")
+            except Exception as e:
+                msg = f"Couldn't read it: {e}"
+            self._safe_set(self._union_test, text=msg)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_union_page(self):
+        lbl = getattr(self, "_union_note", None)
+        if lbl is None or not lbl.winfo_exists() or self.nav.get() != "Union":
+            return
+        text = self._union_text()
+        text = "Switched off" if text == "off" else text[:1].upper() + text[1:]
+        if lbl.cget("text") != text:
+            lbl.configure(text=text)
+        self._union_bar.set(self.logic.union_progress() if self.logic.running else 0)
 
     def toggle_with_check(self):
         if self.logic.running:
@@ -200,16 +442,18 @@ class SmartMacroGUI(StartCheck):
                            command=lambda: self.set_enabled(section, bool(sw.get())))
         if self.cfg[section]["enabled"]:
             sw.select()
-        self._switches[section] = sw
+        self._switches.setdefault(section, []).append(sw)
         return sw
 
     def set_enabled(self, section, on):
         self.cfg[section]["enabled"] = on
+        for sw in [w for w in self._switches.get(section, []) if w.winfo_exists()]:
+            sw.select() if on else sw.deselect()
         other = self.EXCLUSIVE.get(section)
         if on and other and self.cfg[other]["enabled"]:
             self.cfg[other]["enabled"] = False
-            if other in self._switches:
-                self._switches[other].deselect()
+            for sw in [w for w in self._switches.get(other, []) if w.winfo_exists()]:
+                sw.deselect()
             names = {"rotation": "Rotation", "combos": "Skill Combo"}
             self.log(f"{names[section]} on — {names[other]} turned off (only one can run at a time)")
         self.save()
@@ -381,28 +625,29 @@ class SmartMacroGUI(StartCheck):
         self._switch(head, "Enabled", "rotation").pack(side="left", padx=16)
         self._help_btn(top, "Rotation")
         help_box(top, "Casts the highest READY move (top of the list first). READY = its icon matches the snapshot.", t)
-        row = ctk.CTkFrame(top, fg_color="transparent"); row.pack(fill="x", padx=8, pady=(6, 4))
-        ctk.CTkButton(row, text="Hotbar region", width=140, height=28, **BLUE,
+
+        def step(label):
+            row = ctk.CTkFrame(top, fg_color="transparent"); row.pack(fill="x", padx=12, pady=3)
+            ctk.CTkLabel(row, text=label, font=(FONT, 12, "bold"), width=170, anchor="w").pack(side="left")
+            return row
+        row = step("1  Find your hotbar")
+        ctk.CTkButton(row, text="Find it", width=90, height=28, **BLUE, command=self.auto_tune).pack(side="left", padx=3)
+        ctk.CTkButton(row, text="Draw it", width=80, **BTN,
                       command=lambda: self.pick_region(rot, "region")).pack(side="left", padx=3)
-        ctk.CTkLabel(row, text="Slots", font=(FONT, 12, "bold")).pack(side="left", padx=(8, 2))
+        ctk.CTkLabel(row, text="Slots", font=(FONT, 12)).pack(side="left", padx=(12, 4))
         self._pick(row, rot, "slot_count", [str(i) for i in range(1, 11)], 56, int, editable=False,
                    on_save=self.build_cards).pack(side="left")
-        ctk.CTkButton(row, text="Snapshot all", width=140, height=28, **BLUE,
-                      command=self.snapshot_all).pack(side="left", padx=(10, 3))
-        row = ctk.CTkFrame(top, fg_color="transparent"); row.pack(fill="x", padx=8, pady=(0, 8))
-        ctk.CTkButton(row, text="Auto find hotbar", width=150, height=28, **BLUE,
-                      command=self.auto_tune).pack(side="left", padx=3)
-        ctk.CTkButton(row, text="Test", width=56, **BTN, command=self.test_rotation).pack(side="left", padx=3)
-        ctk.CTkButton(row, text="Show", width=56, **BTN, command=self.flash_slots).pack(side="left", padx=3)
+        row = step("2  Picture ready moves")
+        ctk.CTkButton(row, text="Take pictures", width=120, height=28, **BLUE,
+                      command=self.snapshot_all).pack(side="left", padx=3)
+        ctk.CTkButton(row, text="View / retake", width=110, **BTN, command=self.view_snapshots).pack(side="left", padx=3)
+        row = step("3  Check it")
+        ctk.CTkButton(row, text="Test", width=90, **BTN, command=self.test_rotation).pack(side="left", padx=3)
+        ctk.CTkButton(row, text="Show boxes", width=100, **BTN, command=self.flash_slots).pack(side="left", padx=3)
+        ctk.CTkFrame(top, fg_color="transparent", height=6).pack()
 
+        self.build_aim_lock(p)
         self.build_aim_panel(p)
-        tip = ctk.CTkFrame(p, fg_color="transparent"); tip.pack(fill="x", pady=(2, 0))
-        ctk.CTkLabel(tip, text="Meditation, anti screen-shake, mana skin and reset lag are on the Timers page.",
-                     font=(FONT, 11), text_color="#a39d86").pack(side="left", padx=6)
-        sh = ctk.CTkFrame(p, fg_color="transparent"); sh.pack(fill="x", pady=(6, 0))
-        ctk.CTkButton(sh, text="Snapshots", width=96, **BTN, command=self.view_snapshots).pack(side="right", padx=3)
-        ctk.CTkLabel(sh, text="Retake or draw a slot's box in Snapshots", font=(FONT, 11),
-                     text_color="#a39d86").pack(side="right", padx=6)
         self.cards_box = ctk.CTkFrame(p, fg_color="transparent")
         self.cards_box.pack(fill="x", pady=(4, 0))
         self.build_cards()
@@ -417,7 +662,7 @@ class SmartMacroGUI(StartCheck):
         self._timers_next.pack(anchor="w", padx=10, pady=(0, 4))
         self._tick_timers()
         opened = self.__dict__.setdefault("_timers_open", set())
-        for name, build in (("meditation", self.build_meditation), ("anti_shake", self.build_anti_shake),
+        for name, build in (("anti_shake", self.build_anti_shake),
                             ("mana_skin", self.build_mana_skin),
                             ("reset_lag", self.build_reset_lag)):
             build(p)
@@ -442,35 +687,112 @@ class SmartMacroGUI(StartCheck):
             lbl.configure(text="Next: " + (" · ".join(parts) if parts else "nothing switched on"))
         self.root.after(1000, self._tick_timers)
 
-    def build_meditation(self, parent):
+    def _set_meditation(self, on):
+        self.logic.med()["enabled"] = on
+        self.save()
+        for sw in [w for w in self._med_switches if w.winfo_exists()]:
+            sw.select() if on else sw.deselect()
+
+    def build_meditation(self):
         d = self.logic.med()
-        card = ctk.CTkFrame(parent, **CARD); card.pack(fill="x", pady=4)
-        head = ctk.CTkFrame(card, fg_color="transparent"); head.pack(fill="x", padx=10, pady=8)
-        ctk.CTkLabel(head, text="Meditation", font=(FONT, 13, "bold")).pack(side="left")
-        sw = ctk.CTkSwitch(head, text="", width=40, command=lambda: self._set(d, "enabled", bool(sw.get())))
+        p = self._page("Meditation")
+        card = ctk.CTkFrame(p, **CARD); card.pack(fill="x", pady=4)
+        head = ctk.CTkFrame(card, fg_color="transparent"); head.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(head, text="Meditation", font=(FONT, 16, "bold"), text_color="#1c8f52").pack(side="left")
+        sw = ctk.CTkSwitch(head, text="Enabled", font=(FONT, 13, "bold"),
+                           command=lambda: self._set_meditation(bool(sw.get())))
         if d["enabled"]:
             sw.select()
-        sw.pack(side="left", padx=8)
-        self._med_summary = ctk.CTkLabel(head, text="", font=(FONT, 12), text_color="#a39d86")
-        self._med_summary.pack(side="left", padx=4)
-        body = ctk.CTkFrame(card, fg_color="transparent")
-        body.pack(fill="x", padx=10, pady=(0, 8))
-        self._med_settings(body)
-        self._update_med_summary()
-        self._med_card = card
+        self._med_switches.append(sw)
+        sw.pack(side="right")
+        ctk.CTkLabel(card, text="When your mana runs low it puts your items away, sits down, waits until the mana "
+                                "is full and takes them out again. It checks that the mana is really rising and "
+                                "that your moves cast afterwards.", font=(FONT, 12), text_color="#e8dfc5",
+                     anchor="w", justify="left", wraplength=520).pack(fill="x", padx=12, pady=(0, 8))
 
-    def _update_med_summary(self):
-        lbl = getattr(self, "_med_summary", None)
-        if lbl is None or not lbl.winfo_exists():
+        def line(label):
+            row = ctk.CTkFrame(card, fg_color="transparent"); row.pack(fill="x", padx=12, pady=4)
+            ctk.CTkLabel(row, text=label, font=(FONT, 12, "bold"), width=130, anchor="w").pack(side="left")
+            return row
+        row = line("You normally hold")
+        names = {"weapon": "Weapon", "grimoire": "Grimoire", "both": "Both"}
+
+        def pick_hands(v):
+            d["out"] = {n: k for k, n in names.items()}[v]
+            d.pop("hands", None)                     # a new choice beats what was learned before
+            self.save()
+        seg = ctk.CTkSegmentedButton(row, values=list(names.values()), height=28, font=(FONT, 12), command=pick_hands)
+        seg.set(names.get(d["out"], "Weapon"))
+        seg.pack(side="left")
+        row = line("Keys")
+        for label, key in (("Weapon", "weapon_key"), ("Grimoire", "grimoire_key"), ("Meditate", "key")):
+            ctk.CTkLabel(row, text=label, font=(FONT, 12)).pack(side="left", padx=(0, 4))
+            self._entry(row, d, key, 36, lambda v: v.strip().lower()).pack(side="left", padx=(0, 14))
+        row = line("Meditate at")
+        self._pick(row, d, "below", ["5", "10", "15", "20", "25", "30", "40", "50"], 62).pack(side="left")
+        ctk.CTkLabel(row, text="% mana or less", font=(FONT, 12)).pack(side="left", padx=6)
+        row = line("Try it")
+        ctk.CTkButton(row, text="Check mana", width=100, command=self.test_mana, **BTN).pack(side="left")
+        ctk.CTkButton(row, text="Meditate once now", width=140, height=30, **BLUE,
+                      command=self.meditate_now).pack(side="left", padx=6)
+        self.mana_lbl = ctk.CTkLabel(card, text="", font=(FONT, 12), anchor="w", justify="left", wraplength=520)
+        self.mana_lbl.pack(fill="x", padx=12, pady=(2, 8))
+
+        more = ctk.CTkFrame(p, **CARD); more.pack(fill="x", pady=4)
+        ctk.CTkLabel(more, text="More options", font=(FONT, 13, "bold"), anchor="w").pack(fill="x", padx=12, pady=8)
+        body = ctk.CTkFrame(more, fg_color="transparent"); body.pack(fill="x", padx=12, pady=(0, 8))
+
+        def opt(label):
+            row = ctk.CTkFrame(body, fg_color="transparent"); row.pack(fill="x", pady=3)
+            ctk.CTkLabel(row, text=label, font=(FONT, 12), width=190, anchor="w").pack(side="left")
+            return row
+        row = opt("Wait between key presses")
+
+        def all_waits():
+            d["waits"] = {}
+            self.save()
+        self._pick(row, d, "key_delay", ["0.75", "1", "1.5", "2", "3"], 62, on_save=all_waits).pack(side="left")
+        ctk.CTkLabel(row, text="s  (raise it if keys get missed)", font=(FONT, 12),
+                     text_color="#a39d86").pack(side="left", padx=6)
+        row = opt("Fix a move that won't cast after")
+        self._pick(row, d, "stuck_after", ["off", "10", "15", "20", "30", "50"], 62, int).pack(side="left")
+        ctk.CTkLabel(row, text="tries", font=(FONT, 12), text_color="#a39d86").pack(side="left", padx=6)
+        row = opt("Mana bar (found by itself)")
+        ctk.CTkButton(row, text="Draw it myself", width=120, **BTN,
+                      command=lambda: self.pick_region(d, "region")).pack(side="left")
+
+    def meditate_now(self):
+        """One full sit-down and stand-up, from the Meditation page. Presses keys in the game."""
+        lg = self.logic
+        if lg.running:
+            self.mana_lbl.configure(text="Stop the macro first.", text_color="#f08a7e")
             return
-        d = self.logic.med()
-        if not d["region"][2] > d["region"][0]:
-            lbl.configure(text="refills mana when it runs out — Open it and set the mana bar", text_color="#e6b84f")
-            return
-        out = {"weapon": "Weapon", "grimoire": "Grimoire", "both": "Weapon + Grimoire"}.get(d["out"], "Weapon")
-        lbl.configure(text=f"at {float(d.get('below', 5)):g}% mana · {out} out · keys "
-                           f"{'/'.join(k.upper() for k, _ in self.logic.meditation_steps()['away'])} + {d['key'].upper()}",
-                      text_color="#a39d86")
+        self.mana_lbl.configure(text="Switching to Roblox…", text_color="#cfc6ab")
+
+        def run():
+            from utils import go_to_roblox
+            hwnd = go_to_roblox(self.log)
+            if not hwnd:
+                return
+            lg._roblox_hwnd = hwnd
+            time.sleep(0.8)
+            r = lg.mana_reading()
+            if r is None:
+                self._safe_set(self.mana_lbl, text="Couldn't read the mana bar.", text_color="#f08a7e")
+                return
+            if r[0] > 0.9:
+                self._safe_set(self.mana_lbl, text=f"Mana is {r[0] * 100:.0f}% - use some first, so the macro can "
+                                                   "see it rise.", text_color="#e6b84f")
+                return
+            lg.running = True
+            self.on_state_change(True)
+            try:
+                lg.meditate()
+                self._safe_set(self.mana_lbl, text="Done - see the messages on Home.", text_color="#7ee0a6")
+            finally:
+                lg.running = False
+                self.on_state_change(False)
+        threading.Thread(target=run, daemon=True).start()
 
     def build_anti_shake(self, parent):
         d = self.logic.anti_shake()
@@ -494,43 +816,18 @@ class SmartMacroGUI(StartCheck):
         self._pick(row, d, "after", ["0", "0.25", "0.5", "1", "1.5"], 58).pack(side="left")
         word("s")
         row2 = ctk.CTkFrame(card, fg_color="transparent"); row2.pack(fill="x", padx=10, pady=(0, 8))
-        r = d.get("check_region") or [0, 0, 0, 0]
-        has = r[2] > r[0] and r[3] > r[1]
-        status = ctk.CTkLabel(row2, text=("Check: on - after the presses, if that spot still looks like the skill "
-                                          "tree it presses ',' again" if has else
-                                          "Check: off - open the skill tree (,) and pick a spot that only looks like "
-                                          "that IN the skill tree"),
-                              font=(FONT, 11), text_color="#7ee0a6" if has else "#a39d86",
-                              wraplength=430, justify="left")
-
-        shot = {}
-
-        def take():
-            shot["ok"] = self.logic.save_anti_shake_ref()
-
-        def picked():
-            ok = shot.get("ok", False)
-            status.configure(text=("Check: on - saved how that spot looks in the skill tree" if ok
-                                   else "Couldn't take the picture - try again"),
-                             text_color="#7ee0a6" if ok else "#f08a7e")
-
-        def clear():
-            d["check_region"] = [0, 0, 0, 0]; self.save()
-            status.configure(text="Check: off", text_color="#a39d86")
-        ctk.CTkButton(row2, text="Pick spot", width=90, height=24,
-                      command=lambda: self.pick_region(d, "check_region", after=picked, while_hidden=take)).pack(side="left")
-        ctk.CTkButton(row2, text="X", width=26, height=24, fg_color="#34463d",
-                      command=clear).pack(side="left", padx=4)
+        status = ctk.CTkLabel(row2, text="Check: automatic - a skill tree left open is closed again",
+                              font=(FONT, 11), text_color="#7ee0a6", wraplength=430, justify="left")
 
         def test():
             self._hide()
             try:
-                res = self.logic.anti_shake_back_to_normal()
+                res = self.logic.in_skill_tree()
             finally:
                 self.root.deiconify()
-            text, col = {True: ("Not in skill tree", "#7ee0a6"),
-                         False: ("In skill tree", "#e6b84f"),
-                         None: ("Pick a spot first", "#f08a7e")}[res]
+            text, col = {True: ("In skill tree", "#e6b84f"),
+                         False: ("Not in skill tree", "#7ee0a6"),
+                         None: ("Couldn't see Roblox", "#f08a7e")}[res]
             status.configure(text=text, text_color=col)
             self.log(text)
         ctk.CTkButton(row2, text="Test", width=50, height=24, fg_color="#34463d",
@@ -615,112 +912,24 @@ class SmartMacroGUI(StartCheck):
                        "lag. The OK is found with the OK button picture from the Pop Up page. Anything it can't find "
                        "is skipped (nothing is clicked blindly). Test runs it once now.", title)
 
-    def _med_settings(self, body):
-        d = self.logic.med()
-
-        def section(title):
-            ctk.CTkLabel(body, text=title, font=(FONT, 13, "bold")).pack(anchor="w", pady=(6, 2))
-
-        section("When to meditate")
-        row = ctk.CTkFrame(body, fg_color="transparent"); row.pack(fill="x", pady=2)
-
-        def pick_bar():
-            def after():
-                self._update_med_summary()
-                self._fill_med_bar_btn(bar_btn)
-            self.pick_region(d, "region", after=after)
-        bar_btn = ctk.CTkButton(row, text="", width=120, height=28, command=pick_bar)
-        bar_btn.pack(side="left")
-        self._fill_med_bar_btn(bar_btn)
-        ctk.CTkLabel(row, text="Meditate at", font=(FONT, 12)).pack(side="left", padx=(12, 2))
-        self._pick(row, d, "below", ["5", "10", "15", "20", "25", "30", "40", "50"], 58,
-                   on_save=self._update_med_summary).pack(side="left")
-        ctk.CTkLabel(row, text="% mana or less", font=(FONT, 12)).pack(side="left", padx=(2, 0))
-        ctk.CTkButton(row, text="Test", width=56, **BTN, command=self.test_mana).pack(side="right")
-        self.mana_lbl = ctk.CTkLabel(body, text="", font=(FONT, 12))
-        self.mana_lbl.pack(anchor="w")
-
-        section("What you fight with")
-        row = ctk.CTkFrame(body, fg_color="transparent"); row.pack(fill="x", pady=2)
-        names = {"weapon": "Weapon", "grimoire": "Grimoire", "both": "Both"}
-        seg = ctk.CTkSegmentedButton(row, values=list(names.values()), height=26, font=(FONT, 12),
-                                     command=lambda v: (self._set(d, "out", {n: k for k, n in names.items()}[v]),
-                                                        self._med_steps_ui(), self._update_med_summary()))
-        seg.set(names.get(d["out"], "Weapon"))
-        seg.pack(side="left")
-        for label, key in (("weapon", "weapon_key"), ("grimoire", "grimoire_key"), ("meditate", "key")):
-            ctk.CTkLabel(row, text=label, font=(FONT, 12)).pack(side="left", padx=(12, 2))
-            self._entry(row, d, key, 34, lambda v: v.lower(),
-                        on_save=lambda: (self._med_steps_ui(), self._update_med_summary())).pack(side="left")
-
-        section("Timing")
-        row = ctk.CTkFrame(body, fg_color="transparent"); row.pack(fill="x", pady=2)
-        ctk.CTkLabel(row, text="All waits", font=(FONT, 12, "bold")).pack(side="left", padx=(0, 4))
-        self._pick(row, d, "key_delay", ["0.5", "0.75", "1", "1.5", "2", "3"], 60,
-                   on_save=lambda: (d.__setitem__("waits", {}), self.save(), self._med_steps_ui())).pack(side="left")
-        ctk.CTkLabel(row, text="s (sets every wait below)", font=(FONT, 12), text_color="#a39d86").pack(side="left", padx=4)
-        ctk.CTkLabel(row, text="Give up after", font=(FONT, 12)).pack(side="left", padx=(16, 2))
-        self._pick(row, d, "max_wait", ["30", "60", "90", "120", "180", "300"], 60, float).pack(side="left")
-        ctk.CTkLabel(row, text="s", font=(FONT, 12)).pack(side="left", padx=(2, 0))
-        row = ctk.CTkFrame(body, fg_color="transparent"); row.pack(fill="x", pady=2)
-        stuck = ctk.CTkLabel(row, text="Stuck fix: same move", font=(FONT, 12))
-        stuck.pack(side="left", padx=(0, 4))
-        help_box(body, "When the same move casts this many times in a row, it presses the weapon / grimoire key, "
-                       "then the meditation key, and repeats until another move casts.", stuck)
-        self._pick(row, d, "stuck_after", ["off", "10", "15", "20", "30", "50"], 60, int).pack(side="left")
-        ctk.CTkLabel(row, text="times in a row", font=(FONT, 12), text_color="#a39d86").pack(side="left", padx=4)
-        self._med_steps =ctk.CTkFrame(body, fg_color="transparent"); self._med_steps.pack(fill="x", pady=(4, 0))
-        self._med_steps_ui()
-
-    def _fill_med_bar_btn(self, btn):
-        d = self.logic.med()
-        has = d["region"][2] > d["region"][0]
-        btn.configure(text="Mana bar" if has else "Mana bar",
-                      fg_color="#1f9d55" if has else "#1c8f52", hover_color="#187a43" if has else "#16743f")
-
-    def _med_steps_ui(self):
-        box = getattr(self, "_med_steps", None)
-        if box is None or not box.winfo_exists():
-            return
-        for w in box.winfo_children():
-            w.destroy()
-        d = self.logic.med()
-        waits = d.setdefault("waits", {})
-        steps = self.logic.meditation_steps()
-        opts = ["0", "0.25", "0.5", "0.75", "1", "1.5", "2", "3"]
-
-        def wait_box(parent, name):
-            if name not in waits:
-                waits[name] = float(d.get("key_delay", 1.0))
-            self._pick(parent, waits, name, opts, 52).pack(side="left")
-            ctk.CTkLabel(parent, text="s", font=(FONT, 11), text_color="#a39d86").pack(side="left", padx=(1, 2))
-
-        def key(parent, k, color="#b5e8c9"):
-            ctk.CTkLabel(parent, text=f"→ {k.upper()}", font=(FONT, 12, "bold"), text_color=color).pack(side="left", padx=(2, 6))
-
-        r1 = ctk.CTkFrame(box, fg_color="transparent"); r1.pack(fill="x", pady=1)
-        ctk.CTkLabel(r1, text="Start:", width=70, anchor="w", font=(FONT, 12)).pack(side="left", padx=(3, 0))
-        wait_box(r1, "start")
-        for k, name in steps["away"]:
-            key(r1, k); wait_box(r1, name)
-        key(r1, d["key"], "#7ee0a6"); wait_box(r1, "sit")
-        ctk.CTkLabel(r1, text="… until mana is full", font=(FONT, 12), text_color="#a39d86").pack(side="left", padx=4)
-        r2 = ctk.CTkFrame(box, fg_color="transparent"); r2.pack(fill="x", pady=1)
-        ctk.CTkLabel(r2, text="When full:", width=70, anchor="w", font=(FONT, 12)).pack(side="left", padx=(3, 0))
-        key(r2, d["key"], "#7ee0a6"); wait_box(r2, "stand")
-        for k, name in steps["back"]:
-            key(r2, k); wait_box(r2, name)
-
     def test_mana(self):
-        r = self.logic.mana_reading()
-        if r is None:
-            self.mana_lbl.configure(text="set the mana bar first", text_color="#f08a7e")
-            return
-        fill, left, right = r
-        low = self.logic.mana_empty()
-        state = "FULL" if right else ("would meditate" if low else "in use")
-        self.mana_lbl.configure(text=f"mana {fill * 100:.0f}% · {state}",
-                                text_color="#7ee0a6" if right else ("#e6b84f" if low else "#cfc6ab"))
+        """Read the mana bar once. Sends nothing to the game."""
+        def run():
+            from utils import go_to_roblox
+            hwnd = go_to_roblox(self.log)
+            if not hwnd:
+                return
+            self.logic._roblox_hwnd = hwnd
+            time.sleep(0.6)
+            r = self.logic.mana_reading()
+            if r is None:
+                self._safe_set(self.mana_lbl, text="Can't see the mana bar - is the game's HUD showing?",
+                               text_color="#f08a7e")
+                return
+            fill, left, right = r
+            state = "full" if right else ("low - would meditate" if self.logic.mana_empty() else "in use")
+            self._safe_set(self.mana_lbl, text=f"Mana {fill * 100:.0f}% - {state}", text_color="#7ee0a6")
+        threading.Thread(target=run, daemon=True).start()
 
     def build_aim_panel(self, parent):
         self._aim_sel = set()
@@ -1173,7 +1382,7 @@ class SmartMacroGUI(StartCheck):
 
     def auto_tune(self):
         if self.logic.running:
-            self.log("Stop the macro first (F6), then Auto find hotbar.")
+            self.log("Stop the macro first (F6), then press Find it on the Moves page.")
             return
 
         def run():
@@ -1183,10 +1392,10 @@ class SmartMacroGUI(StartCheck):
                 return
             self.logic._roblox_hwnd = hwnd
             if not self.logic.auto_find_hotbar():
-                self.log("Couldn't find the hotbar in this Roblox window - set it with Hotbar region.")
+                self.log("Couldn't find the hotbar in this Roblox window - use Draw it instead.")
                 return
             self.root.after(0, lambda: (self.build_cards(), self.flash_slots()))
-            self.log("Hotbar region moved onto your slots. If your skills changed, press Snapshot all "
+            self.log("Found your hotbar. If your skills changed, press Take pictures "
                      "while they're all ready.")
         threading.Thread(target=run, daemon=True).start()
 
@@ -1822,7 +2031,7 @@ class SmartMacroGUI(StartCheck):
             return
         self.logic.new_loadout(name)
         self._loadout_switched()
-        self.log(f"Loadout '{name}' created (empty) — press Auto find hotbar, then Snapshot all.")
+        self.log(f"Loadout '{name}' created (empty) — press Find it, then Take pictures (Moves page).")
 
     def export_loadout(self):
         from tkinter import filedialog, messagebox
@@ -1853,7 +2062,7 @@ class SmartMacroGUI(StartCheck):
         self._loadout_switched()
         messagebox.showinfo("Import", f"Loadout '{name}' added and selected (your other loadouts are untouched)."
                                       "\n\nIts hotbar region and snapshots come from the other person's screen - "
-                                      "if yours differs, press Auto find hotbar, then Snapshot all.",
+                                      "if yours differs, press Find it, then Take pictures (Moves page).",
                             parent=self.root)
 
     def rename_loadout(self):
@@ -1923,7 +2132,7 @@ class SmartMacroGUI(StartCheck):
             pass
 
     def log(self, msg):
-        self._safe_set(self.status_label, text=f"Status: {msg}")
+        self._safe_set(self.status_label, text=str(msg))
         try:
             self.root.after(0, lambda m=msg: self._remember(m))
         except Exception:
@@ -1944,15 +2153,6 @@ class SmartMacroGUI(StartCheck):
         panel = getattr(self, "run_panel", None)
         if panel is not None:
             panel.add(entry)
-
-    def build_run(self):
-        from gui import open_log_file
-        tab = self.nav.tab("Logs")
-        self.run_panel = RunPanel(tab, self.root, lambda: self.logic.running,
-                                  [("Casts", lambda: sum(self.logic.cast_count.values()))],
-                                  self.logic.setup_problems, lambda go: self.point_to(*go),
-                                  lambda: open_log_file(self.root), self._recent)
-        self.run_panel.pack(fill="both", expand=True, padx=8, pady=8)
 
     def go_back(self):
         self.logic.stop()
